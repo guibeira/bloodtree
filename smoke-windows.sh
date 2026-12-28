@@ -89,3 +89,15 @@ git worktree add -q ../plain -b plain
 cmp ../plain/cache/big.bin cache/big.bin || no "adopt left the ignored folder out"
 [ -z "$(git -C ../plain status --porcelain)" ] || no "adopt left it dirty"
 ok "adopt"
+
+export HOME="$PWD/../home"
+mkdir -p "$HOME/.codex"
+said=$(bt setup) || no "setup: $said"
+echo "$said" | grep -q "every git worktree add" || no "setup without the git hook: $said"
+grep -q "adopt --hook" "$HOME/.codex/hooks.json" || no "Codex's hook"
+git worktree add -q ../hooked -b hooked
+cmp ../hooked/cache/big.bin cache/big.bin || no "the git hook did not adopt"
+[ -z "$(git -C ../hooked status --porcelain)" ] || no "the git hook left it dirty"
+bt setup --undo >/dev/null || no "undo"
+if grep -q bloodtree "$HOME/.codex/hooks.json" "$HOME/.gitconfig"; then no "undo left something"; fi
+ok "setup, a worktree adopted by the git hook, and undo"

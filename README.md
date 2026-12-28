@@ -29,7 +29,7 @@ The installer downloads one file from the latest release, checks its SHA-256 and
 |---|---|---|
 | macOS 15+, Apple Silicon | APFS | `test.sh` |
 | Linux, x86-64 | Btrfs, XFS with reflink | `smoke-linux.sh`, in Docker: Btrfs shares, ext4 doesn't |
-| Windows, x86-64 | ReFS, Dev Drive (Windows 11 24H2) | `smoke-wine.sh`, in Wine: all but the clones, which never ran on a real Windows |
+| Windows, x86-64 | ReFS, Dev Drive (Windows 11 24H2) | `smoke-windows.sh`, on Windows Server 2025: ReFS shares, NTFS doesn't |
 
 Where the disk can't share blocks (ext4, NTFS), or the worktree would be on another disk, `new` refuses and `sync` copies and says so.
 `git worktree add` still makes its full copy there, and the hooks below leave it as git made it.
