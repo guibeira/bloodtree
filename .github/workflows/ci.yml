@@ -65,7 +65,7 @@ jobs:
         run: bash smoke-windows.sh "$PWD/dist/bloodtree-windows-x64.exe" /r/proof shares
       - name: install.sh in Git Bash
         run: |
-          (cd dist && sha256sum bloodtree-windows-x64.exe > SHA256SUMS)
+          (cd dist && sha256sum --text bloodtree-windows-x64.exe > SHA256SUMS) # as the release writes it, on Linux
           BLOODTREE_RELEASE="file:///$(cygpath -m "$PWD/dist")" BLOODTREE_BIN=/r/bin sh install.sh
           cmp /r/bin/bloodtree.exe dist/bloodtree-windows-x64.exe
           /r/bin/bloodtree.exe list
