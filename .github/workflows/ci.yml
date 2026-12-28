@@ -1,0 +1,80 @@
+name: CI
+# Only pushes, never pull_request: one job runs on a Mac of ours, and code from a fork must not reach it.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  macos:
+    runs-on: [self-hosted, macOS, ARM64, bloodtree]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: sh ci/tools.sh blood
+      - run: ./test.sh
+      - run: ./dist.sh macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: macos, path: dist/, if-no-files-found: error }
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: sh ci/tools.sh blood zig
+      - run: ./dist.sh linux windows
+      - name: Btrfs shares, ext4 doesn't
+        run: docker run --rm --privileged -v "$PWD":/b alpine:3.23 sh /b/smoke-linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: linux-windows, path: dist/, if-no-files-found: error }
+
+  windows:
+    needs: linux
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: linux-windows, path: dist }
+      - name: A ReFS disk
+        shell: pwsh
+        run: |
+          $file = "$env:RUNNER_TEMP\refs.vhdx"
+          "create vdisk file=`"$file`" maximum=20480 type=expandable", "select vdisk file=`"$file`"", "attach vdisk", "convert gpt", "create partition primary", "assign letter=R" | Set-Content disk.txt
+          diskpart /s disk.txt
+          Format-Volume -DriveLetter R -FileSystem ReFS -Confirm:$false | Format-List DriveLetter, FileSystem, Size
+          New-Item -ItemType Directory R:\proof, "$env:RUNNER_TEMP\proof" | Out-Null
+          git --version
+      - name: NTFS doesn't share
+        run: bash smoke-windows.sh "$PWD/dist/bloodtree-windows-x64.exe" "$(cygpath "$RUNNER_TEMP")/proof" copies
+      - name: ReFS shares
+        run: bash smoke-windows.sh "$PWD/dist/bloodtree-windows-x64.exe" /r/proof shares
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [macos, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: grep -q "version:\ \"${GITHUB_REF_NAME#v}\"" package.blood || { echo "package.blood is not $GITHUB_REF_NAME"; exit 1; }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { path: dist, merge-multiple: true }
+      - run: cd dist && sha256sum bloodtree-macos-arm64 bloodtree-linux-x64 bloodtree-windows-x64.exe | tee SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "bloodtree ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}

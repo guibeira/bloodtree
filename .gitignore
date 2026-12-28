@@ -1,3 +1,5 @@
 .blood/
 /bloodtree
 dist/
+node_modules/
+/site/install.sh

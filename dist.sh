@@ -1,11 +1,13 @@
 #!/bin/sh
-# Makes dist/, the files of a release, all from a Mac. Blood compiles; Zig (https://ziglang.org/download, in $ZIG or in the PATH)
-# links the Linux program, static with musl, and the Windows one, with mingw's libraries: neither needs anything installed.
+# dist.sh [macos] [linux] [windows]: makes the programs of a release in dist/, all three when none is named.
+# Blood compiles; Zig (https://ziglang.org/download, in $ZIG or in the PATH) links the Linux program, static with musl,
+# and the Windows one, with mingw's libraries: neither needs anything installed. The macOS one only links on a Mac.
 set -e
 cd "$(dirname "$0")"
 PATH=$HOME/.blood/bin:$PATH
 zig=${ZIG:-zig}
-work=$(mktemp -d) # the intermediate code; macOS empties its temporary folder by itself
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 mkdir -p dist
 
 other() { # system, Zig's target, file, libraries
@@ -15,9 +17,13 @@ other() { # system, Zig's target, file, libraries
     (cd "$ir" && "$zig" cc -target "$target" -mcpu=x86_64 -O2 -s -w ./*.ll -o "$out" "$@")
 }
 
-blood build bloodtree.main --release -o dist/bloodtree-macos-arm64
-other linux x86_64-linux-musl bloodtree-linux-x64
-other windows x86_64-windows-gnu bloodtree-windows-x64.exe -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32
-cd dist
-shasum -a 256 bloodtree-macos-arm64 bloodtree-linux-x64 bloodtree-windows-x64.exe > SHA256SUMS
-ls -l
+[ $# -gt 0 ] || set -- macos linux windows
+for system; do
+    case $system in
+        macos) blood build bloodtree.main --release -o dist/bloodtree-macos-arm64 ;;
+        linux) other linux x86_64-linux-musl bloodtree-linux-x64 ;;
+        windows) other windows x86_64-windows-gnu bloodtree-windows-x64.exe -lapi-ms-win-core-synch-l1-2-0 -lbcrypt -lws2_32 ;;
+        *) echo "dist.sh doesn't know $system" >&2; exit 1 ;;
+    esac
+done
+ls -l dist

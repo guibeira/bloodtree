@@ -19,7 +19,7 @@ setup                  hook into git and your agents
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sergiofilhowz/bloodtree/master/install.sh | sh
+curl -fsSL https://sergiofilhowz.github.io/bloodtree/install.sh | sh
 bloodtree setup
 ```
 
@@ -83,7 +83,9 @@ Dates are compared in seconds, so an edit in the same second git wrote may escap
 
 ## Building
 
-Written in [Blood](https://github.com/anomalyco/blood) 0.0.23. `./test.sh` compiles and tests; `./dist.sh` makes the three programs and their
-sums, from a Mac, with [Zig](https://ziglang.org/download) 0.17.1 in `$ZIG` or in the PATH. Blood 0.0.23 can't make one for Intel Macs.
+Written in [Blood](https://github.com/anomalyco/blood) 0.0.23. `./test.sh` compiles and tests; `./dist.sh` makes the three programs from a
+Mac, with [Zig](https://ziglang.org/download) 0.17.1 in `$ZIG` or in the PATH. Blood 0.0.23 can't make one for Intel Macs.
+
+Every push is compiled and proven on the three systems; a tag `v*` also makes the release. The page is `site/`, published from `main`.
 
 MIT

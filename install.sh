@@ -1,5 +1,5 @@
 #!/bin/sh
-# curl -fsSL https://raw.githubusercontent.com/sergiofilhowz/bloodtree/master/install.sh | sh
+# curl -fsSL https://sergiofilhowz.github.io/bloodtree/install.sh | sh
 # Downloads this system's program from the latest release, checks its SHA-256 and puts it in ~/.local/bin.
 set -eu
 from=${BLOODTREE_RELEASE:-https://github.com/sergiofilhowz/bloodtree/releases/latest/download}
