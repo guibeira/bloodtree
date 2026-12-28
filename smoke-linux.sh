@@ -6,7 +6,7 @@ for kind in btrfs ext4; do
     truncate -s 400M /$kind.img
     mkfs.$kind -q /$kind.img
     mkdir -p /$kind
-    mount -o loop /$kind.img /$kind
+    mount -t $kind -o loop /$kind.img /$kind
     mkdir /$kind/proof
 done
 echo "== btrfs"
