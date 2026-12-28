@@ -263,6 +263,29 @@ test "new refuses and leaves nothing" {
     }
 }
 
+/// A git that dies the first time it hears each command about worktrees or branches, as it does when another one is making a worktree.
+priv const UNLUCKY: str = "mkdir ../bin; cat > ../bin/git <<'X'
+#!/bin/sh
+case \"$$*\" in *\" worktree \"* | *\" branch \"*)
+    if mkdir \"$$0.$$(echo \"$$*\" | cksum)\" 2>/dev/null; then echo 'fatal: failed to read .git/worktrees/x/commondir: Undefined error: 0' >&2; exit 128; fi ;;
+esac
+exec \"$$REAL\" \"$$@\"
+X
+chmod 755 ../bin/git; export REAL=$$(command -v git) PATH=$$PWD/../bin:$$PATH"
+
+test "many at the same time, and a git that dies because of another" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        must(main, "for i in 1 2 3 4 5 6; do $$bt new p$$i & done; wait
+            for i in 1 2 3 4 5 6; do [ -f ../main.trees/p$$i/cache/c.bin ] && [ -z \"$$(git -C ../main.trees/p$$i status --porcelain)\" ] || exit 1; done")
+        must(main, "$UNLUCKY; $$bt new w && $$bt list | grep -q ^w && $$bt rm w")
+        assert must(main, "ls -d ../main.trees/w 2>/dev/null; git branch --list w; ls ../bin | grep -c git.") == "w\n4"
+        temp.close()?
+    }
+}
+
 test "adopt turns a plain worktree into a bloodtree and never loses an edit" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("bloodtree")?
@@ -336,8 +359,9 @@ test "setup joins what is there, and undo takes out only what is ours" {
         assert must(dir, "grep -c 'adopt --hook' home/.gemini/config/hooks.json; grep -c '\"Stop\"' home/.gemini/config/hooks.json") == "1\n1"
         must(dir, "grep -q '\"adopt\"' home/.pi/agent/extensions/bloodtree.ts && head -1 home/.claude/skills/bloodtree/SKILL.md | grep -qx -- --- && cmp home/.claude/skills/bloodtree/SKILL.md home/.agents/skills/bloodtree/SKILL.md")
 
-        // With it, plain git makes bloodtrees, many at a time too; a checkout or a clone is left alone.
-        must("$dir/main", "$home for i in 1 2 3 4 5 6; do git worktree add -q ../p$$i & done; wait
+        // With it, plain git makes bloodtrees, many at a time too; a checkout or a clone is left alone. Tries again, because plain git
+        // sometimes dies on the folder of a worktree that another git is still making.
+        must("$dir/main", "$home for i in 1 2 3 4 5 6; do { for try in 1 2 3 4 5; do git worktree add -q ../p$$i && break; done; } & done; wait
             for i in 1 2 3 4 5 6; do [ -f ../p$$i/cache/c.bin ] && git -C ../p$$i config --worktree hook.bloodtree-post-commit.event || exit 1; done")
         must("$dir/main", "$home git clone -q . ../clone && [ ! -e ../clone/cache ] && git worktree add -q --no-checkout ../bare && cd ../bare && git checkout -q -f HEAD && [ ! -e cache ]")
 

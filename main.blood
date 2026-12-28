@@ -22,8 +22,18 @@ pub struct Tree { path: str, branch: str = "", locked: bool = false }
 
 // ---------------------------------------------------------------- git
 
-/// Without the variables git sets for its hooks, which would point at another index.
+/// Git reads the folders of all worktrees, and dies on one that another git is still making: that is over in an instant, so it tries again.
 fn git_with(dir: str, index: str, args: [str]) -> str needs { Machine } fails { Failed } {
+    for _ in 0..20 {
+        try { return git_once(dir, index, args)? } catch {
+            Failed { why } => { if !why.contains("/commondir") { fail Failed { why } } },
+        }
+    }
+    git_once(dir, index, args)?
+}
+
+/// Without the variables git sets for its hooks, which would point at another index.
+fn git_once(dir: str, index: str, args: [str]) -> str needs { Machine } fails { Failed } {
     let cmd = std.sys.command("git")
     let ours: Vec<str> = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX"]
     let env = ["$key=$value" for (key, value) in std.sys.Env.vars() if !ours.contains(key)]
@@ -281,17 +291,23 @@ pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fa
     }
     let known = (try git(main, ["rev-parse", "-q", "--verify", "refs/heads/$name"])).is_ok()
     let from = base ?? if known { name.clone() } else if all[0].branch.is_empty() { "HEAD" } else { all[0].branch.clone() }
+    let made = false
     try {
-        if known && base is .None {
-            git(main, ["worktree", "add", "-q", "--no-checkout", path.clone(), name.clone()])?
-        } else {
+        if !known || base is .Some(_) {
             // The commit and not its name: given a remote branch by name, git would make the new branch track it.
             let start = base ?? "HEAD"
             let commit = git(main, ["rev-parse", "--verify", "--end-of-options", "$start^{commit}"])?.trim().clone()
-            git(main, ["worktree", "add", "-q", "--no-checkout", "-b", name.clone(), path.clone(), commit])?
+            // On its own and not with `add -b`, which can die with the branch made and then can't be tried again.
+            git(main, ["branch", "--no-track", name.clone(), commit])?
+            made = true
         }
+        git(main, ["worktree", "add", "-q", "--no-checkout", path.clone(), name.clone()])?
     } catch {
-        Failed { why } => { tidy(dir); fail Failed { why } },
+        Failed { why } => {
+            if made { let _ = try git(main, ["branch", "-q", "-D", name.clone()]) }
+            tidy(dir)
+            fail Failed { why }
+        },
     }
     try {
         fill(main, path)?
@@ -301,7 +317,7 @@ pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fa
     } catch {
         Failed { why } => {
             let _ = try git(main, ["worktree", "remove", "--force", "--force", path.clone()])
-            if !known { let _ = try git(main, ["branch", "-q", "-D", name.clone()]) }
+            if made { let _ = try git(main, ["branch", "-q", "-D", name.clone()]) }
             tidy(dir)
             fail Failed { why }
         },
