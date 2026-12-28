@@ -1,0 +1,407 @@
+/// The tests call the program (./bloodtree) in a throwaway repository each: run ./test.sh, which compiles it first.
+namespace bloodtree
+
+bundle Lab = { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+
+struct Ran { ok: bool, out: str }
+
+/// Never with the settings of whoever runs the tests: they may have hooks of their own, ours included.
+fn sh(dir: str, script: str) -> Ran needs { Lab } {
+    let cmd = std.sys.command("/bin/bash")
+    for arg in ["-c", "cd \"$$1\" && bt=$$2 && export GIT_CONFIG_GLOBAL=/dev/null HOME=/var/empty && eval \"$$3\" 2>&1", "-", dir.clone(), binary(), script.clone()] { cmd.args.push(arg.clone()) }
+    try { Ran { ok: true, out: std.sys.Process.run(cmd)?.stdout } } catch {
+        std.sys.Nonzero { output } => Ran { ok: false, out: "${output.stdout}${output.stderr}" },
+        std.sys.IoError { path, .. } => Ran { ok: false, out: "did not run: $path" },
+    }
+}
+
+fn binary() -> str needs { Lab } { std.sys.Fs.resolve("bloodtree") ?? "./bloodtree" }
+
+/// Runs and demands success.
+fn must(dir: str, script: str) -> str needs { Lab } {
+    let ran = sh(dir, script)
+    if !ran.ok { std.sys.Stdio.eprintln("failed: $script\n${ran.out}") }
+    assert ran.ok
+    ran.out.trim().clone()
+}
+
+/// A main folder with a bit of everything: an executable, a folder, a name with a space and an accent, a link, ignored files and
+/// changes that were not committed.
+priv const REPO: str = "mkdir main && cd main && git init -q -b master && git config user.email t@t && git config user.name t
+printf 'one\\n' > a.txt; printf 'two\\n' > b.txt; mkdir -p folder/sub; echo three > folder/sub/c.txt; echo four > 'folder/with space é.txt'
+printf '#!/bin/sh\\n' > run.sh; chmod 755 run.sh; ln -s a.txt link; printf 'cache/\\nbuild/\\n*.local\\n' > .gitignore
+git add . && git commit -qm one && git switch -q -c other && echo other > b.txt && echo new > d.txt && git add . && git commit -qm other && git switch -q master
+mkdir cache build; echo cache > cache/c.bin; echo build > build/b.bin; echo dirty >> b.txt; echo loose > loose.txt"
+
+/// All there is to a file of the main folder: contents, kind, permissions, dates (mtime and ctime), size, links and inode.
+priv const PHOTO: str = "find . -path ./.git -prune -o ! -path . -print0 | sort -z | xargs -0 stat -f '%N %Sp %Fm %Fc %z %l %i'
+find . -path ./.git -prune -o -type f -print0 | sort -z | xargs -0 shasum
+shasum .git/index .git/HEAD; git --no-optional-locks status --porcelain"
+
+/// Writes that go through a symlink: in the counterproof, each one must change the main folder.
+priv const WRITES: [str; 7] = [
+    "echo x >> a.txt",
+    "echo x > a.txt",
+    ": > folder/sub/c.txt",
+    "python3 -c \"import mmap; f = open('a.txt', 'r+b'); m = mmap.mmap(f.fileno(), 0); m[0:1] = b'X'; m.flush()\"",
+    "chmod 777 a.txt",
+    "touch -t 200001010000 a.txt",
+    "xattr -w user.test 1 a.txt",
+]
+
+/// The rest of what one does in a worktree.
+priv const OTHERS: [str; 20] = [
+    "echo x > t && mv t a.txt",
+    "mv a.txt z.txt && mv folder another",
+    "rm -rf a.txt folder cache",
+    "chmod 000 a.txt run.sh; chmod 700 folder; chmod 644 a.txt",
+    "echo x >> link",
+    "ln a.txt hard && echo x >> hard",
+    "echo x >> cache/c.bin && echo y > cache/new && echo z > build/b.bin",
+    "sed -i '' s/one/ONE/ a.txt",
+    "echo x > a.txt && git add a.txt && git commit -qm changed",
+    "echo x > a.txt && git restore a.txt",
+    "echo x > a.txt && git checkout -q -- a.txt",
+    "echo x > a.txt && git reset -q --hard",
+    "git reset -q --hard other",
+    "echo x > a.txt && git stash -q && git stash pop -q",
+    "git switch -q -c third other && git switch -q -",
+    "git merge -q other",
+    "echo x > e.txt && git add . && git commit -qm e && git merge -q --no-edit other",
+    "echo x > e.txt && git add . && git commit -qm e && git rebase -q other",
+    "echo x > new.txt && git clean -qfdx",
+    "git rm -q a.txt && git commit -qm out && git gc -q",
+]
+
+/// Does `script` in a new worktree and then removes it; the main folder must be identical all along.
+fn isolated(script: str) needs { Lab } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+    must(temp.path(), REPO)
+    let main = "${temp.path()}/main"
+    let before = must(main, PHOTO)
+    must(main, "$$bt new w")
+    std.test.assert_eq("new", must(main, PHOTO), before)
+    must("$main.trees/w", script)
+    std.test.assert_eq(script, must(main, PHOTO), before)
+    must(main, "$$bt rm w --force && [ ! -e ../main.trees ]")
+    std.test.assert_eq("rm after: $script", must(main, PHOTO), before)
+    temp.close()?
+}
+
+test "no write in the worktree changes the main folder" {
+    provide { std.sys.Host } { for script in WRITES { isolated(script)? } }
+}
+
+test "nothing done in a day's work changes the main folder, files" {
+    provide { std.sys.Host } { for script in OTHERS[0..10] { isolated(script)? } }
+}
+
+test "nothing done in a day's work changes the main folder, git" {
+    provide { std.sys.Host } { for script in OTHERS[10..20] { isolated(script)? } }
+}
+
+test "counterproof: in a folder of symlinks each write changes the main folder, and the photo tells" {
+    provide { std.sys.Host } {
+        for script in WRITES {
+            let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+            must(temp.path(), REPO)
+            let main = "${temp.path()}/main"
+            let before = must(main, PHOTO)
+            must(temp.path(), "mkdir w && cd main && find . -path ./.git -prune -o -type d -exec mkdir -p ../w/{} \\; && find . -path ./.git -prune -o -type f -exec ln -s \"$$PWD/{}\" ../w/{} \\;")
+            must("${temp.path()}/w", script)
+            if must(main, PHOTO) == before { std.sys.Stdio.eprintln("the photo missed: $script") }
+            assert must(main, PHOTO) != before
+            temp.close()?
+        }
+    }
+}
+
+priv const FREE: str = "sync; df -k . | awk 'NR==2 {print $$4}'"
+
+test "born clean, equal to the commit, with what git ignores and without what was not committed" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        must(main, "git config bloodtree.skip build && $$bt new w && $$bt new x other")
+        for name in ["w", "x"] {
+            let tree = "$main.trees/$name"
+            assert must(tree, "git status --porcelain; git diff; git diff --cached") == ""
+            assert must(tree, "cat cache/c.bin; ls -d loose.txt build 2>/dev/null; readlink link; test -x run.sh && echo x") == "cache\na.txt\nx"
+        }
+        assert must("$main.trees/w", "cat b.txt") == "two"
+        assert must("$main.trees/x", "cat b.txt d.txt; git rev-parse --abbrev-ref HEAD") == "other\nnew\nx"
+        // Real clones: 64 MB more in the main folder, and neither a new worktree nor an adopted one spends them.
+        must(main, "dd if=/dev/urandom of=big bs=1m count=64 2>/dev/null && git add big && git commit -qm big")
+        let had = std.num.parse_i64(must(main, FREE)) ?? 0
+        must(main, "$$bt new g && git worktree add -q ../plain && cd ../plain && $$bt adopt")
+        let left = std.num.parse_i64(must(main, FREE)) ?? 0
+        if had - left > 32_000 { std.sys.Stdio.eprintln("spent ${had - left} KB") }
+        assert had - left < 32_000
+        temp.close()?
+    }
+}
+
+test "bloodtree.dir picks where the worktrees go" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = must("${temp.path()}/main", "pwd -P")
+        assert must(main, "$$bt new w") == "$main.trees/w"
+        assert must(main, "git config bloodtree.dir ../a/../b/ && $$bt new x") == "${must(temp.path(), "pwd -P")}/b/x"
+        // Inside the main folder too, where the ignored folder that holds the worktrees must not go into each new one.
+        assert must(main, "mkdir cache/trees && git config bloodtree.dir cache/trees && $$bt new y && $$bt new z") == "$main/cache/trees/y\n$main/cache/trees/z"
+        assert must("$main/cache/trees/z", "[ ! -e cache ] && git status --porcelain") == ""
+        temp.close()?
+    }
+}
+
+test "touched and undone by hand shows until git undoes it, and never gets staged" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        must("${temp.path()}/main", "$$bt new w && sleep 1.1") // git counts dates in seconds
+        let tree = "${temp.path()}/main.trees/w"
+        assert must(tree, "$$bt status") == ""
+        must(tree, "echo changed > a.txt")
+        assert must(tree, "git status --porcelain") == "M a.txt"
+        assert must(tree, "$$bt status") == "M a.txt"
+        must(tree, "echo one > a.txt; echo two > b.txt")
+        assert must(tree, "$$bt status") == "= a.txt\n = b.txt"
+        // git status and git add refresh the index, and the mark must survive them.
+        assert must(tree, "git status --porcelain; git add a.txt b.txt; git diff --cached --name-only") == ""
+        assert !sh(tree, "git commit -qm empty").ok
+        assert must(tree, "$$bt status") == "= a.txt\n = b.txt"
+        // Only what git undid leaves the list (the sleep clears the 1 s of slack in started()).
+        must(tree, "sleep 2.1; echo x > a.txt; git restore a.txt")
+        assert must(tree, "$$bt status") == "= b.txt"
+        must(tree, "git switch -q -c y other")
+        assert must(tree, "$$bt status") == ""
+        // Committed is no longer touched either.
+        must(tree, "echo new > a.txt && git commit -qam new")
+        assert must(tree, "$$bt status") == ""
+        must(tree, "sleep 1.1; echo new > a.txt")
+        assert must(tree, "$$bt status") == "= a.txt"
+        // The main folder got no hook.
+        assert must("${temp.path()}/main", "git config --get-regexp '^hook' || true") == ""
+        temp.close()?
+    }
+}
+
+test "rm refuses what would be lost" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        let tree = "$main.trees/w"
+        must(main, "echo A=1 > env.local")
+        for case in [
+            ("echo x > a.txt", "1 changed file, not committed"),
+            ("echo x > new && echo x > b.txt", "2 changed files, not committed"),
+            ("echo x > a.txt && git commit -qam x", "1 commit that exists nowhere else"),
+            ("echo x > film.local", "film.local, ignored by git and only here"),
+            ("echo A=2 > env.local", "env.local, ignored by git and only here"),
+            ("git worktree lock .", "locked, another session may be using it"),
+        ] {
+            must(main, "$$bt new w")
+            must(tree, case.0)
+            let ran = sh(main, "$$bt rm w")
+            if ran.ok || !ran.out.contains(case.1) { std.sys.Stdio.eprintln("${case.0}: ${ran.out}") }
+            assert !ran.ok && ran.out.contains(case.1)
+            assert must(main, "[ -d ../main.trees/w ] && echo there") == "there"
+            must(main, "$$bt rm w --force && git branch -q -D w")
+        }
+        must(main, "$$bt new w && $$bt rm w && git rev-parse -q --verify w && $$bt new w && $$bt rm w") // the branch stays, and serves again
+        assert must(main, "$$bt list") == ""
+        assert !sh(main, "$$bt rm main").ok && !sh(main, "$$bt rm master").ok
+        // Two folders of the same name, as Codex makes them: only the path tells which.
+        must(main, "git worktree add -q ../one/w -b one && git worktree add -q ../two/w -b two")
+        assert !sh(main, "$$bt rm w --force").ok
+        must(main, "$$bt rm ../two/w && [ -d ../one/w ] && [ ! -e ../two/w ]")
+        temp.close()?
+    }
+}
+
+test "what would not work elsewhere, or leads back, is left behind" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        must(main, "printf 'mods/\\n.venv/\\n.tox/\\n.build/\\nout/\\nnode_modules/\\n' >> .git/info/exclude
+            mkdir -p mods/x .venv/bin .tox/py312 .tox/log .build kit/.build out/Debug node_modules/native/build
+            ln -s \"$$PWD/folder\" mods/x/outside; ln -s ../a.txt cache/within
+            touch .venv/pyvenv.cfg .tox/py312/pyvenv.cfg .build/x kit/Package.swift kit/.build/x out/Debug/CMakeCache.txt out/kept node_modules/native/build/CMakeCache.txt
+            touch build/CMakeCache.txt; git add kit && git commit -qm kit -- kit")
+        let before = must(main, PHOTO)
+        let said = must(main, "NO_COLOR=1 script -q /dev/null $$bt new w | tr -d '\\r'")
+        for line in [
+            "came along   .build  .tox  cache  node_modules  out",
+            "left behind  .tox/py312  .venv  build  kit/.build  +1 (it remembers its old path)",
+            "             mods (mods/x/outside leads into the main folder)",
+        ] {
+            if !said.contains(line) { std.sys.Stdio.eprintln("missing: $line\n$said") }
+            assert said.contains(line)
+        }
+        assert must("$main.trees/w", "ls -d mods .venv .tox/* .build kit/.build out/* node_modules/native/build/* build 2>/dev/null; cat cache/within; git status --porcelain") == ".build\n.tox/log\nnode_modules/native/build/CMakeCache.txt\nout/kept\none"
+        assert must(main, PHOTO) == before
+        temp.close()?
+    }
+}
+
+test "new refuses and leaves nothing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        for name in ["../out", "a/b", "-x", ".x", "a b", "''"] { assert !sh(main, "$$bt new '$name'").ok }
+        assert !sh(main, "$$bt new w not-there").ok
+        must(main, "ln -s \"$$PWD/a.txt\" absolute && git add absolute && git commit -qm absolute")
+        let ran = sh(main, "$$bt new w")
+        assert !ran.ok && ran.out.contains("The link absolute leads into the main folder")
+        assert must(main, "ls -d ../main.trees 2>/dev/null; git worktree list | wc -l | tr -d ' '; git branch --list w") == "1"
+        temp.close()?
+    }
+}
+
+test "adopt turns a plain worktree into a bloodtree and never loses an edit" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        let tree = "${temp.path()}/plain"
+        must(main, "sleep 1.1; git worktree add -q ../plain -b plain")
+        // Edited with the same size, edited longer, with other permissions, ignored on its own; b.txt is dirty in the main folder.
+        must(tree, "printf 'eno\\n' > a.txt; echo mine >> 'folder/with space é.txt'; chmod 700 run.sh; mkdir build; echo mine > build/b.bin")
+        let before = must(main, PHOTO)
+        let edits = "cat a.txt b.txt folder/*.txt build/b.bin; stat -f %Lp run.sh; git status --porcelain"
+        let had = must(tree, edits)
+        let inode = must(tree, "stat -f %i a.txt b.txt run.sh")
+        assert must(tree, "$$bt adopt") == ""
+        assert must(tree, edits) == had
+        assert must(tree, "stat -f %i a.txt b.txt run.sh") == inode
+        assert must(tree, "stat -f '%m %z' folder/sub/c.txt") == must(main, "stat -f '%m %z' folder/sub/c.txt")
+        assert must(tree, "cat cache/c.bin") == "cache"
+        assert must(main, PHOTO) == before
+        // Once is enough, and there is nothing to do in the main folder nor outside a repository.
+        must(tree, "rm -r cache")
+        let photo = must(tree, "stat -f '%N %i %Fc' $$(git ls-files | grep -v ' ')")
+        for dir in [tree.clone(), main.clone(), temp.path().clone()] { assert must(dir, "$$bt adopt; echo '{\"cwd\":\"/\"}' | $$bt adopt --hook") == "" }
+        assert must(tree, "[ ! -e cache ] && stat -f '%N %i %Fc' $$(git ls-files | grep -v ' ')") == photo
+        assert must(main, PHOTO) == before
+        // An agent says where it is on standard input.
+        must(main, "git worktree add -q ../said -b said; (cd / && printf '{\"cwd\":\"%s\"}' \"$$OLDPWD/../said\" | $$bt adopt --hook); (cd / && printf '{\"cwd\":\"\",\"workspacePaths\":[\"%s\"]}' \"$$OLDPWD/../said\" | $$bt adopt --hook)")
+        assert must("${temp.path()}/said", "cat cache/c.bin") == "cache"
+        temp.close()?
+    }
+}
+
+test "without a terminal: only the path, columns split by tabs, no colour" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = must("${temp.path()}/main", "pwd -P")
+        assert must(main, "FORCE_COLOR=1 $$bt new w && $$bt new x && $$bt new y") == "$main.trees/w\n$main.trees/x\n$main.trees/y"
+        must(main, "git worktree lock ../main.trees/x; rm -r ../main.trees/y; cd ../main.trees/x; dd if=/dev/zero of=big bs=1000 count=5 2>/dev/null; echo x > a.txt")
+        // The 4 bytes are b.txt, which git wrote because the main folder's was dirty.
+        assert must(main, "$$bt list") == "w\tw\t0\t4\nx\tx\t2\t5006\tlocked\ny\ty\t0\t0\tgone"
+        assert must(main, "$$bt | grep -c \"$$(printf '\\033')\" || true") == "0"
+        // In a terminal, colour unless NO_COLOR says otherwise, and the art only where it fits.
+        let look = "script -q /dev/null /bin/bash -c \"stty cols $$1; $$2 $$bt\""
+        assert must(main, "f() { $look; }; f 100 'env -u NO_COLOR TERM=xterm COLORTERM=truecolor'").contains("38;2;224;50;47")
+        assert must(main, "f() { $look; }; f 100 'env -u NO_COLOR -u COLORTERM TERM=xterm'").contains("38;5;160")
+        assert !must(main, "f() { $look; }; f 80 'env -u NO_COLOR TERM=xterm'").contains("▀")
+        assert !must(main, "f() { $look; }; f 100 'env NO_COLOR=1 TERM=xterm'").contains("\x1b")
+        temp.close()?
+    }
+}
+
+/// A home with all four agents, where two already have hooks.
+priv const HOME: str = "mkdir -p home/.claude home/.codex home/.gemini/config home/.pi/agent elsewhere; echo {} > home/.pi/agent/auth.json
+printf '{\\n  \"description\": \"mine\",\\n  \"hooks\": {\\n    \"SessionStart\": [\\n      {\\n        \"hooks\": [\\n          {\\n            \"type\": \"command\",\\n            \"command\": \"echo é\",\\n            \"timeout\": 1.50\\n          }\\n        ]\\n      }\\n    ],\\n    \"Stop\": []\\n  }\\n}\\n' > elsewhere/hooks.json
+ln -s ../../elsewhere/hooks.json home/.codex/hooks.json; chmod 600 elsewhere/hooks.json
+printf '{\\n  \"status\": {\\n    \"Stop\": []\\n  }\\n}' > home/.gemini/config/hooks.json
+printf '[user]\\n\\tname = t\\n\\temail = t@t\\n' > home/.gitconfig; cp -R home before; cp elsewhere/hooks.json before.json"
+
+test "setup joins what is there, and undo takes out only what is ours" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        let dir = temp.path().clone()
+        must(dir, HOME)
+        must(dir, REPO)
+        let home = "export HOME=$dir/home GIT_CONFIG_GLOBAL=$dir/home/.gitconfig;"
+        must(dir, "$home $$bt setup && cp -R home once && $$bt setup && diff -r home once")
+        assert must(dir, "stat -f '%Lp %HT' elsewhere/hooks.json home/.codex/hooks.json") == "600 Regular File\n755 Symbolic Link"
+        let codex = must(dir, "cat elsewhere/hooks.json")
+        assert codex.contains("echo é") && codex.contains("1.50") && codex.contains("startup|resume") && codex.contains("adopt --hook")
+        assert must(dir, "grep -c 'adopt --hook' home/.gemini/config/hooks.json; grep -c '\"Stop\"' home/.gemini/config/hooks.json") == "1\n1"
+        must(dir, "grep -q '\"adopt\"' home/.pi/agent/extensions/bloodtree.ts && head -1 home/.claude/skills/bloodtree/SKILL.md | grep -qx -- --- && cmp home/.claude/skills/bloodtree/SKILL.md home/.agents/skills/bloodtree/SKILL.md")
+
+        // With it, plain git makes bloodtrees, many at a time too; a checkout or a clone is left alone.
+        must("$dir/main", "$home for i in 1 2 3 4 5 6; do git worktree add -q ../p$$i & done; wait
+            for i in 1 2 3 4 5 6; do [ -f ../p$$i/cache/c.bin ] && git -C ../p$$i config --worktree hook.bloodtree-post-commit.event || exit 1; done")
+        must("$dir/main", "$home git clone -q . ../clone && [ ! -e ../clone/cache ] && git worktree add -q --no-checkout ../bare && cd ../bare && git checkout -q -f HEAD && [ ! -e cache ]")
+
+        must(dir, "$home $$bt setup --undo")
+        must(dir, "diff -r home before && cmp elsewhere/hooks.json before.json")
+        must(dir, "$home $$bt setup --undo && diff -r home before")
+        temp.close()?
+    }
+}
+
+test "setup refuses a file it can't read, says which and changes nothing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        let dir = temp.path().clone()
+        must(dir, HOME)
+        let home = "export HOME=$dir/home GIT_CONFIG_GLOBAL=$dir/home/.gitconfig;"
+        for case in [
+            (".gemini/config/hooks.json", "{ // a comment\n}", "is not valid JSON"),
+            (".codex/hooks.json", "{\"hooks\": []}", "doesn't look like a hooks file"),
+            (".agents/skills/bloodtree/SKILL.md", "my own", "is not bloodtree's"),
+        ] {
+            must(dir, "rm -rf home && cp -R before home && mkdir -p home/.agents/skills/bloodtree && printf '%s' '${case.1}' > 'home/${case.0}' && rm -rf broken && cp -R home broken")
+            let ran = sh(dir, "$home $$bt setup")
+            if ran.ok || !ran.out.contains("~/${case.0} ${case.2}") { std.sys.Stdio.eprintln(ran.out) }
+            assert !ran.ok && ran.out.contains("~/${case.0} ${case.2}")
+            must(dir, "diff -r home broken")
+            must(dir, "cp before.json elsewhere/hooks.json")
+        }
+        // An older git: says so, and the rest is set up. A Pi folder that Pi never used doesn't count.
+        must(dir, "rm -rf home && cp -R before home && rm home/.pi/agent/auth.json && mkdir bin && printf '#!/bin/sh\\n[ \"$$3\" != --version ] || { echo git version 2.50.1; exit; }\\nexec %s \"$$@\"\\n' \"$$(command -v git)\" > bin/git && chmod 755 bin/git")
+        let old = must(dir, "$home PATH=$dir/bin:$$PATH $$bt setup")
+        assert old.contains("┃ git  needs git 2.54, this one is 2.50.1") && old.contains("○ Claude Code   needs git 2.54") && old.contains("● Codex") && old.contains("○ Pi            not installed")
+        temp.close()?
+    }
+}
+
+test "sync mirrors by cloning, touches only what changed and never the source" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        must(main, "mkfile 1m cache/big.bin; echo id > a.txt.import; mkdir -p .godot && echo cache > .godot/c")
+        let before = must(main, PHOTO)
+        let same = "diff -r --exclude .bloodtree --exclude .git . ../copy"
+        assert must(main, "$$bt sync . ../copy") == "" // quiet: it cloned everything; when it copies, it says so
+        assert must(main, same) == ""
+        assert must(main, PHOTO) == before
+
+        // In the copy: edited, gone, extra, a file where a folder was, a link moved. All comes back, and what didn't change isn't even touched.
+        let inode = must(main, "stat -f %i ../copy/cache/big.bin")
+        must("${temp.path()}/copy", "echo x >> a.txt; mv b.txt extra; mkdir -p another/deep; mv folder another/folder; echo z > folder; mv link another/link; ln -s extra link; echo game > .godot/c; echo mine > a.txt.import")
+        assert must(main, PHOTO) == before
+        must(main, "$$bt sync . ../copy --keep .godot --keep '*.import'")
+        assert must(main, "cat ../copy/.godot/c ../copy/a.txt.import; stat -f %i ../copy/cache/big.bin; readlink ../copy/link; ls ../copy") == "game\nmine\n$inode\na.txt\n${must(main, "ls")}"
+        must(main, "$$bt sync . ../copy")
+        assert must(main, same) == ""
+        assert must(main, PHOTO) == before
+
+        // Refuses what would delete someone else's files.
+        assert !sh(main, "mkdir ../mine && echo x > ../mine/x && $$bt sync . ../mine").ok
+        assert must(main, "cat ../mine/x") == "x"
+        assert !sh(main, "$$bt sync . folder").ok && !sh(main, "$$bt sync folder .").ok && !sh(main, "$$bt sync . .").ok
+        assert !sh(main, "$$bt sync nothing ../copy").ok && !sh(main, "$$bt sync . ../copy --hold x").ok
+        assert must(main, PHOTO) == before
+        temp.close()?
+    }
+}

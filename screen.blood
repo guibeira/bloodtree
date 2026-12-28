@@ -1,0 +1,196 @@
+/// What a person sees in a terminal: colours, the tree, and text beside it. Pipes get plain text.
+namespace bloodtree
+
+/// 30x20 pixels, two to a character cell. D canopy, L light, B bark, S shade, R blood.
+priv const TREE: [str; 20] = [
+    "..........DDLDDDDLDD..........",
+    ".......DLLDDLDDDDDLDDDD.......",
+    "....DLLDDLLDDDLDDDDLDDDDDD....",
+    "..DLLDDLDDDDLDDDDDDDDDDDDDDD..",
+    ".DLDDDDDDDDDDDDDDDDDDDDDDDDDD.",
+    "DDDDDDDBDDBDDDBDDBDDDBDDDDDDDD",
+    "DDDDB..B..B...B..B...B..RDDDDD",
+    "DD..BB..B.BB..BS.B..BB..R..DDD",
+    "D....BBSB..B..BS.BS.B..RR....D",
+    "......BBBB.BB.BSBBSBB.RR......",
+    "........BBBSBBBSBS.RRRR.......",
+    "..........BBBSBBBRRRR.........",
+    "............BBBBRRS...........",
+    ".............BBRRS............",
+    ".............BBRSS............",
+    ".............BBRSS............",
+    ".............BBRSS............",
+    ".............BBRSS............",
+    "............BBBRSSS...........",
+    "...........BB.BRB.SS..........",
+]
+
+priv const STUMP: [str; 10] = [
+    "....BBBBBBBB....",
+    "..BBRRRRRRRRBB..",
+    ".BRRBBBBBBBBRRB.",
+    ".BRBBRRRRRRBBRB.",
+    ".BRRBBBBBBBBRRB.",
+    "..BBRRRRRRRRBB..",
+    "..BBBBBBBBBSSS..",
+    "..BBBBBBBBBSSS..",
+    "..BBBBBBBBBSSS..",
+    ".BBB.BBBB..SSSS.",
+]
+
+/// The columns between the art and the text.
+priv const GAP: u64 = 3
+
+pub enum Art { None, Tree, Calm, Stump }
+
+fn pixels(art: Art) -> Vec<str> {
+    match art {
+        .None => [],
+        .Tree => [row.clone() for row in TREE],
+        .Calm => [row.replace("R", "B") for row in TREE],
+        .Stump => [row.clone() for row in STUMP],
+    }
+}
+
+// Colour travels inside the text as control bytes: \x01, a letter, the text, \x02. `paint` turns them into escapes, or drops them.
+
+/// Blood: what changed, what would be lost, what to type.
+fn red(text: str) -> str { "\x01r$text\x02" }
+
+/// Leaf: alive and well.
+fn green(text: str) -> str { "\x01g$text\x02" }
+
+fn dim(text: str) -> str { "\x01d$text\x02" }
+
+/// Bold in the terminal's own colour, because pure white vanishes on a light background.
+fn bold(text: str) -> str { "\x01w$text\x02" }
+
+@derive(Copy, Eq)
+priv enum Ink { Plain, Palette, Full }
+
+fn ink(fd: i32) -> Ink needs { Machine } {
+    if !std.sys.Stdio.is_tty(fd) || !std.sys.ColorMode.is_enabled(.Auto, fd) { return .Plain }
+    let depth = std.sys.Env.var("COLORTERM") ?? ""
+    if depth == "truecolor" || depth == "24bit" { .Full } else { .Palette }
+}
+
+fn colour(letter: u32, ink: Ink) -> str {
+    let (full, near) = match letter {
+        'r' => ("255;106;92", "203"),
+        'g' => ("124;199;162", "115"),
+        'd' => ("181;157;146", "138"),
+        'D' => ("31;81;64", "22"),
+        'L' => ("63;138;104", "29"),
+        'B' => ("240;223;200", "223"),
+        'S' => ("201;169;140", "180"),
+        _ => ("224;50;47", "160"),
+    }
+    if ink is .Full { "2;$full" } else { "5;$near" }
+}
+
+fn paint(text: str, ink: Ink) -> str {
+    let out = ""
+    let opening = false
+    for c in text.chars() {
+        if opening {
+            opening = false
+            if ink is .Plain { continue }
+            out.push(if c == 'w' { "\x1b[1m" } else { "\x1b[38;${colour(c, ink)}m" })
+        } else if c == 1 {
+            opening = true
+        } else if c == 2 {
+            if !(ink is .Plain) { out.push("\x1b[0m") }
+        } else if ink is .Plain || c >= 32 || c == '\n' || c == '\t' { // a file name could carry escapes of its own
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+/// The columns `text` takes.
+fn long(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// One character for two pixels, `top` over `low`.
+fn cell(top: u8, low: u8, ink: Ink) -> str {
+    let (up, down) = (top.to_u32(), low.to_u32())
+    if top == '.' && low == '.' {
+        " "
+    } else if top == low {
+        "\x1b[38;${colour(up, ink)}m█\x1b[0m"
+    } else if low == '.' {
+        "\x1b[38;${colour(up, ink)}m▀\x1b[0m"
+    } else if top == '.' {
+        "\x1b[38;${colour(down, ink)}m▄\x1b[0m"
+    } else {
+        "\x1b[38;${colour(up, ink)};48;${colour(down, ink)}m▀\x1b[0m"
+    }
+}
+
+/// Whether a person reads the output, and not a program.
+fn watched() -> bool needs { Machine } { std.sys.Stdio.is_tty(1) }
+
+fn columns() -> u64 needs { Machine } {
+    let out = std.os.from_raw(1)
+    let size = try std.sys.Tty.winsize(out)
+    let _ = std.os.into_raw(move out)
+    if size is .Ok(size) { size.cols.to_u64() } else { 0 }
+}
+
+/// `text` with the art on its left, both centred. Without colour, or where they don't fit side by side, only the text.
+fn screen(art: Art, text: str) -> str needs { Machine } {
+    if !watched() { return "${paint(text, .Plain)}\n" }
+    let ink = ink(1)
+    let lines = text.split("\n")
+    let rows = pixels(art)
+    let longest: u64 = 0
+    for line in lines { longest = std.num.max(longest, long(paint(line, .Plain))) }
+    if ink is .Plain || rows.is_empty() || rows[0].len() + GAP + longest > columns() { return "\n${paint(text, ink)}\n\n" }
+    let tall = rows.len() / 2
+    let height = std.num.max(tall, lines.len())
+    let art_top = (height - tall) / 2
+    let text_top = (height - lines.len()) / 2
+    let out = "\n"
+    for i in 0..height {
+        if i >= art_top && i < art_top + tall {
+            let (top, low) = (rows[2 * (i - art_top)].clone(), rows[2 * (i - art_top) + 1].clone())
+            for x in 0..top.len() { out.push(cell(top.byte(x), low.byte(x), ink)) }
+        } else {
+            out.push(" ".repeat(rows[0].len()))
+        }
+        out.push(" ".repeat(GAP))
+        if i >= text_top && i - text_top < lines.len() { out.push(paint(lines[i - text_top], ink)) }
+        out.push("\n")
+    }
+    out.push("\n")
+    out
+}
+
+// ---------------------------------------------------------------- words
+
+/// 1258291 is 1.2 MB, as `ls -h` counts.
+fn size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit: u64 = 1024
+    let names = ["KB", "MB", "GB", "TB"]
+    let at: u64 = 0
+    while at < 3 && bytes >= unit * 1024 { unit = unit * 1024; at += 1 }
+    let tenths = (bytes / (unit / 1024) * 10 + 512) / 1024
+    if tenths < 100 { "${tenths / 10}.${tenths % 10} ${names[at]}" } else { "${(tenths + 5) / 10} ${names[at]}" }
+}
+
+fn pad(text: str, wide: u64) -> str {
+    let has = long(text)
+    if has >= wide { text.clone() } else { "$text${" ".repeat(wide - has)}" }
+}
+
+fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// The home folder as `~`.
+fn short(path: str) -> str needs { Machine } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() && path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}

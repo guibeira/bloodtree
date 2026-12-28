@@ -1,0 +1,202 @@
+/// `bloodtree setup`: one hook in git, and one for each agent that makes worktrees where git's hooks don't run.
+namespace bloodtree
+
+/// What tells our files from someone else's.
+priv const SIGN: str = "bloodtree setup --undo"
+
+priv const SKILL: str = """
+---
+name: bloodtree
+description: Make, list and remove git worktrees that share disk blocks with the main folder, with dependencies and build caches already in them. Use it whenever you need a git worktree or an isolated copy of a repository.
+---
+
+# bloodtree
+
+A worktree made by bloodtree is an ordinary git worktree whose files are copy-on-write clones: it costs almost no disk, and it is born
+with what git ignores (node_modules, target, .env). Writing in it never changes the main folder.
+
+- `bloodtree new <name> [base]` makes the branch and the folder, and prints only the path: `cd "$(bloodtree new fix-login)"`.
+  Without a base it starts from the main folder's commit; for a fresh one, `git fetch` and pass `origin/main`.
+- `bloodtree list` prints name, branch, changed files, bytes and state, split by tabs.
+- `bloodtree status` prints what `git status --porcelain` does, and ` = file` for a file edited and put back by hand.
+- `bloodtree rm <name>` removes the folder and keeps the branch. It refuses when work would be lost: read what it says, and don't
+  pass `--force` unless the user agreed to lose it.
+- `bloodtree adopt`, inside a worktree made by `git worktree add`, turns it into one of these.
+
+Python environments, CMake folders and SwiftPM's `.build` don't come along, because they remember their old path: make them again.
+If the disk can't share blocks, `new` refuses. Tell the user before falling back to `git worktree add`, which is a full copy.
+
+<!-- Written by bloodtree setup; bloodtree setup --undo removes it. -->
+"""
+
+/// `$$BLOODTREE` is this program's path, as a JSON string.
+priv const PI: str = """
+// Written by bloodtree setup; bloodtree setup --undo removes it.
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.on("session_start", async (_event, ctx) => {
+    await pi.exec($$BLOODTREE, ["adopt"], { cwd: ctx.cwd }).catch(() => {});
+  });
+}
+"""
+
+/// A file as it will be, or `None` to remove it.
+priv struct Change { path: str, text: Option<str> }
+
+pub fn setup(exe: str, undo: bool) needs { Machine } fails { Failed } {
+    let home = (std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? fail Failed { why: "There is no HOME to set up." }).replace("\\", "/")
+    // ponytail: the usual folders only; CODEX_HOME and CLAUDE_CONFIG_DIR are not read.
+    let claude = exists("$home/.claude")
+    let codex = exists("$home/.codex")
+    let antigravity = false
+    for name in ["config", "antigravity", "antigravity-cli", "antigravity-ide"] { if exists("$home/.gemini/$name") { antigravity = true } }
+    let pi = exists("$home/.pi/agent/auth.json") // Pi writes it when it first runs; other tools make the folder without it
+    let command = "${quoted(exe)} adopt --hook"
+
+    // Everything is read and checked before anything is written.
+    let changes: Vec<Change> = []
+    if codex {
+        let entry = object([("matcher", text("startup|resume")), ("hooks", list_of(object([("type", text("command")), ("command", text(command))])))])
+        plan_json("$home/.codex/hooks.json", if undo { .None } else { .Some(entry) }, true, mut changes)?
+    }
+    if antigravity {
+        let entry = object([("SessionStart", list_of(object([("type", text("command")), ("command", text(command)), ("timeout", std.json.Value.from_i64(300))])))])
+        plan_json("$home/.gemini/config/hooks.json", if undo { .None } else { .Some(entry) }, false, mut changes)?
+    }
+    plan_file("$home/.pi/agent/extensions/bloodtree.ts", if undo || !pi { .None } else { .Some("${PI.replace("$$BLOODTREE", std.json.encode(exe))}\n") }, mut changes)?
+    plan_file("$home/.agents/skills/bloodtree/SKILL.md", if undo || !(codex || antigravity || pi) { .None } else { .Some("$SKILL\n") }, mut changes)?
+    plan_file("$home/.claude/skills/bloodtree/SKILL.md", if undo || !claude { .None } else { .Some("$SKILL\n") }, mut changes)?
+
+    let version = git(".", ["--version"])?.trim().replace("git version ", "")
+    let hooks = knows_hooks(version)
+    if undo {
+        let _ = try git(".", ["config", "--global", "--remove-section", "hook.bloodtree"])
+    } else {
+        // Only for a worktree just made: then the commit it comes from is all zeros. And always a success, or `git worktree add` fails.
+        let safe = quoted(exe)
+        git(".", ["config", "--global", "hook.bloodtree.command", "f() { case $$1 in *[!0]*) ;; *) [ ! -x $safe ] || $safe adopt --hook </dev/null || true ;; esac; }; f"])?
+        git(".", ["config", "--global", "hook.bloodtree.event", "post-checkout"])?
+    }
+    for change in changes { apply(change)? }
+
+    if undo { return show(.Stump, "${bold("bloodtree")} is out of git and of your agents.\nThe worktrees it made stay as they are.")? }
+    let old = "needs git 2.54, this one is ${version.split(" ")[0]}"
+    let lines: Vec<str> = ["${bold("┃")} ${bold("git")}  ${if hooks { "every git worktree add grows a bloodtree" } else { old.clone() }}", bold("┃")]
+    let agents = [
+        ("Claude Code", claude && hooks, if claude { old.clone() } else { "not installed" }, "through git"),
+        ("Codex", codex, "not installed", "when a session starts"),
+        ("Antigravity", antigravity, "not installed", "when a session starts"),
+        ("Pi", pi, "not installed", "when a session starts"),
+    ]
+    for i in 0..agents.len() {
+        let (name, ready, missing, when) = agents[i].clone()
+        let joint = bold(if i + 1 == agents.len() { "┗━━" } else { "┣━━" })
+        lines.push(if ready { "$joint${green("●")} ${bold(name)}${pad("", 14 - name.len())}${dim(when)}" } else { "$joint${dim("○ ${pad(name, 14)}$missing")}" })
+    }
+    lines.push("")
+    if codex { lines.push("  Codex asks you to trust the hook: run ${bold("/hooks")} in it.") }
+    lines.push("  ${dim("bloodtree setup --undo takes it all out")}")
+    show(.Calm, std.text.join(lines, "\n"))?
+}
+
+/// git reads hooks from its settings since 2.54.
+fn knows_hooks(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() < 2 { return false }
+    let major = std.num.parse_u64(parts[0]) ?? 0
+    major > 2 || major == 2 && (std.num.parse_u64(parts[1]) ?? 0) >= 54
+}
+
+// ---------------------------------------------------------------- files
+
+fn plan_file(path: str, text: Option<str>, mut changes: Vec<Change>) needs { Machine } fails { Failed } {
+    if exists(path) {
+        let mine = (std.sys.Fs.read_text(path) ?? "").contains(SIGN)
+        if !mine && text is .None { return }
+        if !mine { fail Failed { why: "${short(path)} is not bloodtree's, so nothing was changed." } }
+    } else if text is .None {
+        return
+    }
+    changes.push(Change { path: path.clone(), text: text.clone() })
+}
+
+/// Our entry in a hooks file, with all the rest as it was. Codex keeps lists under `hooks`, by event; Antigravity, named entries.
+fn plan_json(path: str, entry: Option<std.json.Value>, codex: bool, mut changes: Vec<Change>) needs { Machine } fails { Failed } {
+    let there = exists(path)
+    if !there && entry is .None { return }
+    let old = if there { std.sys.Fs.read_text(path) ?? "?" } else { "" }
+    let whole = if old.trim().is_empty() { object([]) } else {
+        std.json.Value.parse(old) ?? fail Failed { why: "${short(path)} is not valid JSON, so nothing was changed." }
+    }
+    let odd = Failed { why: "${short(path)} doesn't look like a hooks file, so nothing was changed." }
+    if !whole.is_object() { fail odd }
+    let next = if !codex { with(whole, "bloodtree", entry) } else {
+        let hooks = member(whole, "hooks") ?? object([])
+        let starts = if hooks.is_object() { member(hooks, "SessionStart") ?? .List(std.buf.new<std.json.Value>()) } else { fail odd }
+        let .List(groups) = starts else { fail odd }
+        let kept = std.buf.new<std.json.Value>()
+        for i in 0..groups.len() {
+            let words = std.json.encode(groups[i])
+            if !(words.contains("bloodtree") && words.contains(" adopt --hook")) { kept.push(groups[i].clone()) }
+        }
+        if entry is .Some(ours) { kept.push(ours.clone()) }
+        if entry is .None && kept.len() == groups.len() { return }
+        with(whole, "hooks", .Some(with(hooks, "SessionStart", if kept.len() == 0 { .None } else { .Some(.List(kept)) })))
+    }
+    if next == whole { return }
+    let pretty = std.json.format_pretty(std.json.encode(next)) ?? fail odd
+    changes.push(Change { path: path.clone(), text: .Some(if old.is_empty() || old.ends_with("\n") { "$pretty\n" } else { pretty }) })
+}
+
+fn apply(change: Change) needs { Machine } fails { Failed } {
+    let .Some(text) = change.text else {
+        io(try std.sys.Fs.remove(change.path))?
+        // The folders we may have made, when nothing else is in them.
+        let ours: Vec<str> = ["bloodtree", "skills", ".agents", "extensions", "agent"]
+        let dir = parent(change.path)
+        while ours.contains(leaf(dir)) { tidy(dir); dir = parent(dir) }
+        return
+    }
+    io(try std.sys.Fs.make_dir_all(parent(change.path)))?
+    if !exists(change.path) { return io(try std.sys.write_text(change.path, text))? }
+    // Through links, since settings often live in another repository, with the same permissions, and whole or not at all.
+    let path = real(change.path)?
+    let temp = "$path.bloodtree"
+    let _ = io(try std.sys.Fs.copy_file_with(path, temp, std.sys.CopyOptions {}))?
+    io(try std.sys.write_text(temp, text))?
+    io(try std.sys.Fs.rename(temp, path))?
+}
+
+// ---------------------------------------------------------------- JSON
+
+fn text(value: str) -> std.json.Value { .Str(value.clone()) }
+
+fn list_of(value: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(value.clone())
+    .List(items)
+}
+
+fn object(members: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let out = std.json.object()
+    for (key, value) in members { out.push(key, value) }
+    out.finish()
+}
+
+fn member(value: std.json.Value, key: str) -> Option<std.json.Value> { if value.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None } }
+
+/// `whole` with `key` set to `value`, in its place or at the end, or without it.
+fn with(whole: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let done = false
+    if whole is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]); continue }
+            if value is .Some(new) && !done { out.push(key, new) }
+            done = true
+        }
+    }
+    if value is .Some(new) && !done { out.push(key, new) }
+    out.finish()
+}

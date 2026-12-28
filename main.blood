@@ -1,0 +1,893 @@
+/// bloodtree: git worktrees made of clones. A worktree shares its disk blocks with the main folder, and the system splits each
+/// file on its first write: clonefile on macOS (APFS), FICLONE on Linux (Btrfs, XFS), CopyFile on Windows (ReFS, Dev Drive).
+namespace bloodtree
+
+/// The system calls themselves, not `cp` nor `copy_file`: those quietly make a full copy when they can't clone.
+priv extern service Disk {
+    @target(os: "macos") fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    @target(os: "macos") fn statfs(path: std.ffi.CStr, @ptr mut about: [u8]) -> i32 = "statfs";
+    @target(os: "linux") fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    @target(os: "linux") fn ioctl(fd: i32, request: u64, ...from: i32) -> i32 fails { std.os.Errno } = "ioctl";
+    @target(os: "linux") fn close(fd: i32) -> i32 = "close";
+    @target(os: "windows") fn volume(@ptr root: [u16], label: Option<std.ffi.Ptr<u16>>, label_size: u32, serial: Option<std.ffi.Ptr<u32>>, longest: Option<std.ffi.Ptr<u32>>, mut flags: u32, @ptr mut name: [u16], name_size: u32) -> i32 = "GetVolumeInformationW";
+    @target(os: "windows") fn copy_file(@ptr from: [u16], @ptr to: [u16], keep: i32) -> i32 = "CopyFileW";
+}
+
+pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Tty, std.os.Libc, std.mem.Arena, Disk }
+
+/// `why` goes to the terminal after a ✕. Empty: the command was not understood.
+pub struct Failed { why: str }
+
+pub struct Tree { path: str, branch: str = "", locked: bool = false }
+
+// ---------------------------------------------------------------- git
+
+/// Without the variables git sets for its hooks, which would point at another index.
+fn git_with(dir: str, index: str, args: [str]) -> str needs { Machine } fails { Failed } {
+    let cmd = std.sys.command("git")
+    let ours: Vec<str> = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX"]
+    let env = ["$key=$value" for (key, value) in std.sys.Env.vars() if !ours.contains(key)]
+    if !index.is_empty() { env.push("GIT_INDEX_FILE=$index") }
+    cmd.env = .Some(move env)
+    for word in ["-C", dir.clone()] { cmd.args.push(word.clone()) }
+    for arg in args { cmd.args.push(arg.clone()) }
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.Nonzero { output } => fail Failed { why: "git ${args[0]}: ${output.stderr.trim()}" },
+        std.sys.IoError { path, .. } => fail Failed { why: "$path did not run" },
+    }
+}
+
+fn git(dir: str, args: [str]) -> str needs { Machine } fails { Failed } { git_with(dir, "", args)? }
+
+/// The entries of an output made with `-z`.
+fn items(text: str) -> Vec<str> { [part.clone() for part in text.split("\0") if !part.is_empty()] }
+
+/// The first one is always the main folder.
+fn trees(dir: str) -> Vec<Tree> needs { Machine } fails { Failed } {
+    let found: Vec<Tree> = []
+    for line in git(dir, ["worktree", "list", "--porcelain", "-z"])?.split("\0") {
+        let last = found.len()
+        if line.starts_with("worktree ") {
+            found.push(Tree { path: line[9..line.len()].clone() })
+        } else if line.starts_with("branch refs/heads/") {
+            found[last - 1].branch = line[18..line.len()].clone()
+        } else if line.starts_with("locked") {
+            found[last - 1].locked = true
+        }
+    }
+    found
+}
+
+fn git_dir(tree: str) -> str needs { Machine } fails { Failed } {
+    git(tree, ["rev-parse", "--absolute-git-dir"])?.trim().clone()
+}
+
+fn changed(tree: str) -> Vec<str> needs { Machine } fails { Failed } {
+    items(git(tree, ["--no-optional-locks", "status", "--porcelain", "--no-renames", "-z"])?)
+}
+
+// ---------------------------------------------------------------- files
+
+fn io<T>(move result: Result<T, std.sys.IoError>) -> T fails { Failed } {
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => fail Failed { why: "${e.path}: ${e.kind}" },
+    }
+}
+
+fn exists(path: str) -> bool needs { Machine } { std.sys.Fs.exists(path) ?? false }
+
+/// The path without links, with forward slashes.
+fn real(path: str) -> str needs { Machine } fails { Failed } {
+    let found = io(try std.sys.Fs.resolve(path))?
+    if std.os.target() is .Windows { found.replace("\\", "/") } else { found }
+}
+
+fn cstr(path: str) -> std.ffi.CStr needs { Machine } fails { Failed } {
+    std.ffi.CStr.from_str(path) ?? fail Failed { why: "$path is not a valid file name" }
+}
+
+/// Clones a file or a link (on macOS, a whole folder too) to `to`, which must not exist. `false`: the disk can't share blocks.
+fn clone(from: str, to: str) -> bool needs { Machine } fails { Failed } {
+    if std.os.target() is .MacOs {
+        let source = cstr(from)?
+        let target = cstr(to)?
+        try { let _ = Disk.clonefile(source, target, 1)?; return true } catch { // 1: CLONE_NOFOLLOW
+            std.os.Errno { code } => {
+                if code == 18 || code == 45 { return false } // EXDEV, ENOTSUP
+                fail Failed { why: "$from was not cloned (errno $code)" }
+            },
+        }
+    }
+    let stat = io(try std.sys.Fs.stat(from))?
+    if stat.kind is .Symlink {
+        io(try std.sys.Fs.symlink(io(try std.sys.Fs.read_link(from))?, to))?
+        return true
+    }
+    if std.os.target() is .Windows { return clone_windows(from, to)? }
+    if !clone_linux(from, to, stat.mode.to_u32() & 0o777)? { return false }
+    keep_date(stat, to)?
+    true
+}
+
+fn clone_linux(from: str, to: str, mode: u32) -> bool needs { Machine } fails { Failed } {
+    let source_path = cstr(from)?
+    let target_path = cstr(to)?
+    try {
+        let source = Disk.open(source_path, 0o2000000, 0)? // O_RDONLY | O_CLOEXEC
+        defer { let _ = Disk.close(source) }
+        let target = Disk.open(target_path, 0o2000301, mode)? // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+        defer { let _ = Disk.close(target) }
+        let _ = Disk.ioctl(target, 0x40049409, source)? // FICLONE
+        true
+    } catch {
+        std.os.Errno { code } => {
+            let _ = try std.sys.Fs.remove(to)
+            if code == 18 || code == 22 || code == 25 || code == 38 || code == 95 { return false } // EXDEV, EINVAL, ENOTTY, ENOSYS, EOPNOTSUPP
+            fail Failed { why: "$from was not cloned (errno $code)" }
+        },
+    }
+}
+
+/// CopyFile on Windows 11 (24H2) clones by itself on ReFS and copies elsewhere: it only counts where the volume can share blocks.
+fn clone_windows(from: str, to: str) -> bool needs { Machine } fails { Failed } {
+    let drive = real(parent(to))?
+    let source = real(parent(from))?
+    if drive.len() < 3 || drive[1..3] != ":/" || drive[0..3] != source[0..3] { return false }
+    let flags: u32 = 0
+    let name = Vec.filled<u16>(64, 0)
+    let known = Disk.volume(wide("${drive[0..2]}\\"), .None, 0, .None, .None, mut flags, mut name.items.slice_mut(0, 64), 64)
+    if known == 0 || flags & 0x08000000 == 0 { return false } // FILE_SUPPORTS_BLOCK_REFCOUNTING
+    if Disk.copy_file(wide(from), wide(to), 1) == 0 { fail Failed { why: "$from was not cloned" } }
+    true
+}
+
+fn wide(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path.replace("/", "\\"))
+    units.push(0)
+    units
+}
+
+fn keep_date(from: std.sys.Stat, to: str) needs { Machine } fails { Failed } {
+    io(try std.sys.Fs.set_times(to, .Omit, .At { value: from.modified }))?
+}
+
+/// A clone where nothing else will do.
+fn must_clone(from: str, to: str) needs { Machine } fails { Failed } {
+    if !clone(from, to)? { fail Failed { why: "$from can't be shared with ${parent(to)}: one of them is on a disk that can't, or they are on two disks." } }
+}
+
+/// The name of the file system that holds the folder `path`, to say in a message.
+fn disk_name(path: str) -> str needs { Machine } fails { Failed } {
+    if std.os.target() is .Windows {
+        let name = Vec.filled<u16>(64, 0)
+        let flags: u32 = 0
+        let _ = Disk.volume(wide("${real(path)?[0..2]}\\"), .None, 0, .None, .None, mut flags, mut name.items.slice_mut(0, 64), 64)
+        return letters([unit.to_u8() for unit in name if unit < 128])
+    }
+    if std.os.target() is .MacOs {
+        let about = Vec.filled<u8>(4096, 0)
+        let _ = Disk.statfs(cstr(path)?, mut about.items.slice_mut(0, 4096))
+        return letters(about.view_of()[72..88]) // f_fstypename
+    }
+    let df = std.sys.command("df")
+    for arg in ["-PT", path.clone()] { df.args.push(arg.clone()) }
+    let said = try { std.sys.Process.run(df)?.stdout.lines() } catch { _ => return "" }
+    let words = [word.clone() for word in said[said.len() - 1].split(" ") if !word.is_empty()]
+    if words.len() > 1 { words[1].clone() } else { "" }
+}
+
+/// The text before the first zero.
+fn letters(bytes: [u8]) -> str {
+    let out = ""
+    for c in bytes {
+        if c == 0 || c >= 128 { break }
+        out.push_byte(c)
+    }
+    out
+}
+
+fn inside(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+fn within(path: str, folders: [str]) -> bool { folders.any({ folder => inside(path, folder) }) }
+
+fn bare(entry: str) -> str { if entry.ends_with("/") { entry[0..entry.len() - 1].clone() } else { entry.clone() } }
+
+/// What git ignores in `dir`, each whole folder as one entry.
+fn ignored(dir: str) -> Vec<str> needs { Machine } fails { Failed } {
+    [bare(entry) for entry in items(git(dir, ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"])?)]
+}
+
+/// Ignored folders that stay behind because the user said so: `git config --add bloodtree.skip <folder>`.
+fn skipped(main: str) -> Vec<str> needs { Machine } {
+    let set = git(main, ["config", "--get-all", "bloodtree.skip"]) ?? ""
+    [folder.clone() for folder in set.split("\n") if !folder.is_empty()]
+}
+
+fn parent(path: str) -> str { std.path.parent(path) ?? "" }
+
+fn leaf(path: str) -> str { path[parent(path).len() + 1..path.len()].clone() }
+
+/// Where the worktrees go: beside the main folder, because tools that look for settings in the folders above would find the
+/// main folder's from inside it. `git config bloodtree.dir` picks another place, relative to the main folder.
+fn home_of_trees(main: str) -> str needs { Machine } {
+    let set = (git(main, ["config", "bloodtree.dir"]) ?? "").trim().clone()
+    if set.is_empty() { return "$main.trees" }
+    if std.path.is_abs(set) { bare(set) } else { std.path.normalize("$main/$set") }
+}
+
+/// Removes `dir` if nothing is left in it.
+fn tidy(dir: str) needs { Machine } { let _ = try std.os.rmdir(dir) }
+
+// ---------------------------------------------------------------- sizes
+//
+// A file counts as new when its size or its date is not the main folder's: a clone keeps both, and any write changes the date.
+// A big file edited in place still shares most of its blocks, so the real cost can only be lower than what we say.
+// ponytail: a file made again in the main folder with the same size and date (some package managers fix the dates) counts as
+// shared. If that matters, ATTR_CMNEXT_PRIVATESIZE on macOS and FIEMAP on Linux tell block by block.
+
+pub struct Weight { all: u64 = 0, fresh: u64 = 0 }
+
+fn same(theirs: str, ours: std.sys.Stat) -> bool needs { Machine } {
+    let there = try std.sys.Fs.stat(theirs)
+    there is .Ok(stat) && stat.kind is .File && stat.len == ours.len && stat.modified == ours.modified
+}
+
+fn weigh(main: str, tree: str) -> Weight needs { Machine } {
+    let weight = Weight {}
+    for entry in std.sys.Fs.list(tree) ?? [] {
+        if entry.name != ".git" { add_weight("$main/${entry.name}", "$tree/${entry.name}", mut weight) }
+    }
+    weight
+}
+
+fn add_weight(theirs: str, ours: str, mut weight: Weight) needs { Machine } {
+    let stat = try std.sys.Fs.stat(ours)
+    if stat is .Ok(stat) {
+        if stat.kind is .Dir {
+            for entry in std.sys.Fs.list(ours) ?? [] { add_weight("$theirs/${entry.name}", "$ours/${entry.name}", mut weight) }
+        } else if stat.kind is .File {
+            weight.all += stat.len
+            if !same(theirs, stat) { weight.fresh += stat.len }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- new
+
+/// What a worktree took from the main folder's ignored files, and what it did not, with the reason.
+pub struct Carried { along: Vec<str> = [], left: Vec<(str, str)> = [] }
+
+pub struct Grown { path: str, from: str, commit: str, carried: Carried }
+
+priv const OLD_PATH: str = "it remembers its old path"
+
+pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fails { Failed } {
+    let all = trees(".")?
+    let main = all[0].path.clone()
+    let ok = !name.is_empty() && !name.starts_with(".") && !name.starts_with("-")
+    for c in name.chars() {
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95) { ok = false }
+    }
+    if !ok { fail Failed { why: "A name takes letters, digits, dots, - and _, and starts with a letter, a digit or _." } }
+    let dir = home_of_trees(main)
+    let path = "$dir/$name"
+    if exists(path) { fail Failed { why: "$path already exists." } }
+    io(try std.sys.Fs.make_dir_all(dir))?
+    if !shares(main, dir, name)? {
+        let why = no_share(main, dir, all)?
+        tidy(dir)
+        fail Failed { why }
+    }
+    let known = (try git(main, ["rev-parse", "-q", "--verify", "refs/heads/$name"])).is_ok()
+    let from = base ?? if known { name.clone() } else if all[0].branch.is_empty() { "HEAD" } else { all[0].branch.clone() }
+    try {
+        if known && base is .None {
+            git(main, ["worktree", "add", "-q", "--no-checkout", path.clone(), name.clone()])?
+        } else {
+            // The commit and not its name: given a remote branch by name, git would make the new branch track it.
+            let start = base ?? "HEAD"
+            let commit = git(main, ["rev-parse", "--verify", "--end-of-options", "$start^{commit}"])?.trim().clone()
+            git(main, ["worktree", "add", "-q", "--no-checkout", "-b", name.clone(), path.clone(), commit])?
+        }
+    } catch {
+        Failed { why } => { tidy(dir); fail Failed { why } },
+    }
+    try {
+        fill(main, path)?
+        let carried = carry(main, path, all)?
+        watch(exe, main, path)?
+        Grown { path: path.clone(), from: from.clone(), commit: git(path, ["rev-parse", "--short", "HEAD"])?.trim().clone(), carried }
+    } catch {
+        Failed { why } => {
+            let _ = try git(main, ["worktree", "remove", "--force", "--force", path.clone()])
+            if !known { let _ = try git(main, ["branch", "-q", "-D", name.clone()]) }
+            tidy(dir)
+            fail Failed { why }
+        },
+    }
+}
+
+/// Whether `dir` can hold clones of the main folder's files: tries one.
+fn shares(main: str, dir: str, name: str) -> bool needs { Machine } fails { Failed } {
+    let probe = "$dir/.bloodtree-$name"
+    let _ = try std.sys.Fs.remove(probe)
+    let shared = clone("${git_dir(main)?}/HEAD", probe)?
+    let _ = try std.sys.Fs.remove(probe)
+    shared
+}
+
+fn no_share(main: str, dir: str, all: Vec<Tree>) -> str needs { Machine } fails { Failed } {
+    let here = io(try std.sys.Fs.stat(main))?
+    let there = io(try std.sys.Fs.stat(dir))?
+    let weight = Weight {}
+    for file in items(git(main, ["ls-files", "-z"])?) { add_weight("", "$main/$file", mut weight) }
+    let skip = skipped(main)
+    for entry in ignored(main)? {
+        if !within(entry, skip) && !holds_tree(all, "$main/$entry") && !moves_badly("$main/$entry") { add_weight("", "$main/$entry", mut weight) }
+    }
+    let full = "A bloodtree here would be a full ${size(weight.all)} copy."
+    let instead = dim("git worktree add still works, at full size")
+    if here.dev != there.dev {
+        return "${bold("Two disks can't share blocks")} (${short(main)} and ${short(dir)}), so nothing was made.\n\n  $full\n\n  $instead"
+    }
+    let name = disk_name(dir)?
+    let named = if name.is_empty() { "" } else { " ($name)" }
+    "${bold("This disk can't share blocks")}$named, so nothing was made.\n\n  $full\n  It works on APFS, Btrfs, XFS with reflink, ReFS and Dev Drive.\n\n  $instead"
+}
+
+/// Clones what the main folder has and lets git fix what differs from the commit: it writes only that, always into new files.
+fn fill(main: str, path: str) needs { Machine } fails { Failed } {
+    git(path, ["read-tree", "HEAD"])?
+    let made: Set<str> = Set.new()
+    for line in items(git(path, ["ls-files", "-s", "-z"])?) {
+        if line.starts_with("160000") { continue } // ponytail: a submodule stays empty, as in git; `git submodule update` fills it
+        let file = line[(line.find("\t") ?? 0) + 1..line.len()].clone()
+        let from = "$main/$file"
+        let there = try std.sys.Fs.stat(from)
+        if there is .Ok(stat) && !(stat.kind is .File | .Symlink) || there.is_err() { continue }
+        let to = "$path/$file"
+        if made.insert(parent(to)) { io(try std.sys.Fs.make_dir_all(parent(to)))? }
+        must_clone(from, to)?
+    }
+    let _ = git(path, ["status", "--porcelain"])? // compares contents and notes in the index what is already right
+    git(path, ["reset", "-q", "--hard"])?
+    if way_in(main, path, path)? is .Some(link) {
+        fail Failed { why: "The link $link leads into the main folder: writing through it would change the original." }
+    }
+}
+
+/// Clones the main folder's ignored files that the worktree doesn't have.
+fn carry(main: str, path: str, all: Vec<Tree>) -> Carried needs { Machine } fails { Failed } {
+    let carried = Carried {}
+    let skip = skipped(main)
+    for entry in ignored(main)? {
+        let from = "$main/$entry"
+        let to = "$path/$entry"
+        if inside(path, from) || within(entry, skip) || exists(to) { continue }
+        // The base commit may have another .gitignore, where this would show up as a new file.
+        if (try git(path, ["check-ignore", "-q", "--", "$entry/"])).is_err() { continue }
+        if holds_tree(all, from) { carried.left.push((entry.clone(), "it holds worktrees")); continue }
+        if moves_badly(from) { carried.left.push((entry.clone(), OLD_PATH.clone())); continue }
+        io(try std.sys.Fs.make_dir_all(parent(to)))?
+        clone_tree(from, to)?
+        if way_in(main, path, to)? is .Some(link) { // ignored files are a convenience: without this one the worktree still works
+            io(try std.sys.Fs.remove_tree(to))?
+            carried.left.push((entry.clone(), "$link leads into the main folder"))
+            continue
+        }
+        // ponytail: looks one folder down (.tox/py312, out/Debug) and no further. Deeper ones are inside node_modules or a Cargo
+        // target, which keep built libraries there and break without them.
+        for inner in std.sys.Fs.list(to) ?? [] {
+            if inner.kind is .Dir && moves_badly("$from/${inner.name}") {
+                io(try std.sys.Fs.remove_tree("$to/${inner.name}"))?
+                carried.left.push(("$entry/${inner.name}", OLD_PATH.clone()))
+            }
+        }
+        carried.along.push(entry.clone())
+    }
+    carried
+}
+
+fn holds_tree(all: Vec<Tree>, folder: str) -> bool { all.view_of()[1..all.len()].any({ tree => inside(tree.path, folder) }) }
+
+/// A CMake folder, a SwiftPM build or a Python environment: they write down where they are, and fail or act on the main folder
+/// from anywhere else.
+fn moves_badly(folder: str) -> bool needs { Machine } {
+    exists("$folder/CMakeCache.txt") || exists("$folder/pyvenv.cfg") || leaf(folder) == ".build" && exists("${parent(folder)}/Package.swift")
+}
+
+/// The first link in `folder`, of the worktree `path`, that leads into the main folder: a door to write there.
+fn way_in(main: str, path: str, folder: str) -> Option<str> needs { Machine } fails { Failed } {
+    let real_main = real(main)?
+    let real_path = real(path)?
+    for link in links(folder)? {
+        let target = real(link) ?? ""
+        if inside(target, real_main) && !inside(target, real_path) { return .Some(link[path.len() + 1..link.len()].clone()) }
+    }
+    .None
+}
+
+fn links(folder: str) -> Vec<str> needs { Machine } fails { Failed } {
+    let stat = io(try std.sys.Fs.stat(folder))?
+    if stat.kind is .Symlink { return [folder.clone()] }
+    if !(stat.kind is .Dir) { return [] }
+    let found: Vec<str> = []
+    for entry in io(try std.sys.Fs.list(folder))? {
+        if entry.kind is .Dir | .Symlink { for link in links("$folder/${entry.name}")? { found.push(link.clone()) } }
+    }
+    found
+}
+
+/// A whole folder. On macOS one clonefile takes it all; elsewhere, file by file.
+fn clone_tree(from: str, to: str) needs { Machine } fails { Failed } {
+    if std.os.target() is .MacOs || !(io(try std.sys.Fs.stat(from))?.kind is .Dir) { return must_clone(from, to)? }
+    io(try std.sys.Fs.make_dir_all(to))?
+    for entry in io(try std.sys.Fs.list(from))? { clone_tree("$from/${entry.name}", "$to/${entry.name}")? }
+}
+
+// ---------------------------------------------------------------- adopt
+
+/// Turns the plain worktree that holds `dir` into a bloodtree. `None` where there is nothing to do: outside a repository, in the
+/// main folder, in one already adopted. A `hook` has nobody to tell why the disk can't.
+pub fn adopt(exe: str, dir: str, hook: bool) -> Option<Grown> needs { Machine } fails { Failed } {
+    let said = try git(dir, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"])
+    let .Ok(said) = said else { return .None }
+    let dirs = said.lines()
+    if dirs.len() < 3 || dirs[0] == dirs[1] || exists("${dirs[0]}/$TOUCHED") { return .None }
+    // One at a time: the git hook and the agent's may both arrive.
+    let lock = std.os.lock_file("${dirs[0]}/bloodtree.lock") ?? return .None
+    defer std.os.close_quiet(move lock)
+
+    let path = dirs[2].clone()
+    let all = trees(path)?
+    let main = all[0].path.clone()
+    if !shares(main, path, "adopt")? {
+        if hook { return .None }
+        fail Failed { why: no_share(main, path, all)? }
+    }
+    let temp = "${dirs[0]}/bloodtree.new"
+    for file in items(git(path, ["ls-files", "-z"])?) { swap("$main/$file", "$path/$file", temp)? }
+    let _ = try std.sys.Fs.remove(temp)
+    let carried = carry(main, path, all)?
+    let _ = git(path, ["status", "--porcelain"])? // the files are new to git's index: let it look at them once
+    watch(exe, main, path)?
+    let base = git(path, ["merge-base", "HEAD", git(main, ["rev-parse", "HEAD"])?.trim().clone()]) ?? git(path, ["rev-parse", "HEAD"])?
+    .Some(Grown {
+        path,
+        from: if all[0].branch.is_empty() { "HEAD" } else { all[0].branch.clone() },
+        commit: git(main, ["rev-parse", "--short", base.trim().clone()])?.trim().clone(),
+        carried,
+    })
+}
+
+/// Puts a clone of `from` in the place of `to` if both hold the same bytes. The clone brings the main folder's date, which is what
+/// the caches that come along were built against. Anything that differs, even by its permissions, stays as it is.
+fn swap(from: str, to: str, temp: str) needs { Machine } fails { Failed } {
+    let there = try std.sys.Fs.stat(from)
+    let here = try std.sys.Fs.stat(to)
+    let .Ok(theirs) = there else { return }
+    let .Ok(ours) = here else { return }
+    if !(theirs.kind is .File && ours.kind is .File) || ours.len == 0 || ours.len != theirs.len || ours.mode != theirs.mode { return }
+    if ours.nlink > 1 || ours.file_id() == theirs.file_id() || !same_bytes(from, to)? { return }
+    let _ = try std.sys.Fs.remove(temp)
+    must_clone(from, temp)?
+    // Someone may have saved either file while we read them.
+    // ponytail: a save between this check and the rename is lost; it takes a program that writes in the first instant of a worktree.
+    if io(try std.sys.Fs.stat(from))? != theirs || io(try std.sys.Fs.stat(to))? != ours { return }
+    io(try std.sys.Fs.rename(temp, to))?
+}
+
+fn same_bytes(one: str, other: str) -> bool needs { Machine } fails { Failed } {
+    let left = std.sys.Fs.open(one, .Read) ?? fail Failed { why: "$one could not be read" }
+    defer std.os.close_quiet(move left)
+    let right = std.sys.Fs.open(other, .Read) ?? fail Failed { why: "$other could not be read" }
+    defer std.os.close_quiet(move right)
+    let at: u64 = 0
+    loop {
+        let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let got = io(try std.sys.Fs.read_at(left, at, 1_048_576, mut a))?
+        let _ = io(try std.sys.Fs.read_at(right, at, 1_048_576, mut b))?
+        if a.view_of() != b.view_of() { return false }
+        if got == 0 { return true }
+        at += got
+    }
+}
+
+// ---------------------------------------------------------------- touched
+//
+// git compares contents, so a file edited and then undone by hand leaves `git status`. To remember it we keep, in the folder git has
+// for this worktree, a copy of the index (bloodtree.index: size, date and inode of each file when git wrote it) and the list of
+// what was touched up to that copy (bloodtree.touched). That list, even empty, is also the mark of a bloodtree.
+
+priv const TOUCHED: str = "bloodtree.touched"
+
+/// Sets the hooks in this worktree only. They need git 2.54; with an older one, a touched mark never leaves by itself.
+fn watch(exe: str, main: str, path: str) needs { Machine } fails { Failed } {
+    if std.os.target() is .Windows { // ponytail: a hook there can't tell when git started; `status` shows only what git shows
+        return io(try std.sys.write_text("${git_dir(path)?}/$TOUCHED", ""))?
+    }
+    per_tree_settings(main)?
+    let safe = quoted(exe)
+    for event in ["post-index-change", "post-checkout", "post-commit"] {
+        // `|| true` because `git checkout` exits with what its post-checkout hook does.
+        git(path, ["config", "--worktree", "hook.bloodtree-$event.command", "f() { [ ! -x $safe ] || $safe git-wrote $event $$PPID \"$$@\" || true; }; f"])?
+        git(path, ["config", "--worktree", "hook.bloodtree-$event.event", event.clone()])?
+    }
+    remember(path, [])?
+}
+
+/// Lets each worktree have settings of its own. Under a lock, because agents make worktrees at the same time and git gives up
+/// when it finds the file taken.
+fn per_tree_settings(main: str) needs { Machine } fails { Failed } {
+    let lock = std.os.lock_file_blocking("${git_dir(main)?}/bloodtree.lock") ?? fail Failed { why: "bloodtree can't write in $main/.git" }
+    defer std.os.close_quiet(move lock)
+    if (git(main, ["config", "extensions.worktreeConfig"]) ?? "") != "true\n" { let _ = git(main, ["config", "extensions.worktreeConfig", "true"])? }
+}
+
+/// For a shell: sh here, and on Windows both sh and cmd.
+fn quoted(path: str) -> str { if std.os.target() is .Windows { "\"$path\"" } else { "'${path.replace("'", "'\\''")}'" } }
+
+fn remember(tree: str, touched: Vec<str>) needs { Machine } fails { Failed } {
+    let dir = git_dir(tree)?
+    let copy = "$dir/bloodtree.index"
+    if exists(copy) { io(try std.sys.Fs.remove(copy))? }
+    must_clone("$dir/index", copy)?
+    io(try std.sys.write_text("$dir/$TOUCHED", std.text.join(touched, "\0")))?
+}
+
+fn touched(tree: str) -> Vec<str> needs { Machine } fails { Failed } {
+    let dir = git_dir(tree)?
+    let copy = "$dir/bloodtree.index"
+    if !exists(copy) { return [] }
+    let found = items(std.sys.Fs.read_text("$dir/$TOUCHED") ?? "")
+    // Not the ctime: the Finder changes it just by looking at a file.
+    for file in items(git_with(tree, copy, ["-c", "core.trustctime=false", "diff-files", "--name-only", "-z"])?) {
+        if !found.contains(file) { found.push(file.clone()) }
+    }
+    found
+}
+
+/// When the process `pid` started, in ns.
+fn started(pid: str) -> i64 needs { Machine } fails { Failed } {
+    let ps = std.sys.command("ps")
+    for arg in ["-o", "etime=", "-p", pid.clone()] { ps.args.push(arg.clone()) }
+    let elapsed = try { std.sys.Process.run(ps)?.stdout } catch { _ => fail Failed { why: "git $pid is already gone" } }
+    let seconds: i64 = 0 // [[dd-]hh:]mm:ss
+    let scale: [i64; 4] = [1, 60, 3600, 86400]
+    let parts = elapsed.trim().replace("-", ":").split(":")
+    parts.reverse()
+    for i in 0..parts.len() { seconds = seconds + (std.num.parse_i64(parts[i]) ?? 0) * scale[i] }
+    // ponytail: ps counts whole seconds; what a hand saved in the second before git passes for written by git.
+    std.sys.Clock.wall().ns - (seconds + 1) * 1_000_000_000
+}
+
+/// The hook: git just wrote in this worktree, and what it wrote is no longer touched.
+fn git_wrote(event: str, pid: str, flag: str) needs { Machine } fails { Failed } {
+    if event == "post-index-change" && flag != "1" { return } // only the index changed: a `git status`, a `git add`
+    let tree = git(".", ["rev-parse", "--show-toplevel"])?.trim().clone()
+    let left = touched(tree)?
+    if event == "post-commit" {
+        let commit = items(git(tree, ["diff-tree", "-r", "--root", "--no-commit-id", "--name-only", "-z", "HEAD"])?)
+        left.retain { file => !commit.contains(file) }
+    } else {
+        let start = started(pid)?
+        let mine: Vec<str> = []
+        for file in left {
+            let stat = try std.sys.Fs.stat("$tree/$file")
+            if stat is .Ok(s) && s.modified.ns < start { mine.push(file.clone()) }
+        }
+        left = move mine
+    }
+    remember(tree, left)?
+}
+
+// ---------------------------------------------------------------- status, list and rm
+
+/// A line for a script, as it is.
+fn say(line: str) needs { Machine } fails { Failed } { io(try std.sys.Stdio.write_out("$line\n"))? }
+
+fn show(art: Art, text: str) needs { Machine } fails { Failed } { io(try std.sys.Stdio.write_out(screen(art, text)))? }
+
+pub fn status() needs { Machine } fails { Failed } {
+    let tree = git(".", ["rev-parse", "--show-toplevel"])?.trim().clone()
+    let differs = changed(tree)?
+    let same = [file.clone() for file in touched(tree)? if !differs.any({ line => line[3..line.len()] == file })]
+    if !watched() {
+        for line in differs { say(line)? }
+        for file in same { say(" = $file")? }
+        return
+    }
+    let main = trees(tree)?[0].clone()
+    let text = "${bold("┃")} "
+    if main.path == tree {
+        text.push(bold(trunk(main)))
+    } else {
+        let ahead = std.num.parse_u64(git(tree, ["rev-list", "--count", "HEAD", "--not", git(main.path, ["rev-parse", "HEAD"])?.trim().clone()])?.trim()) ?? 0
+        text.push("${bold(leaf(tree))}, ${count(ahead, "commit", "commits")} ahead of ${trunk(main)}")
+    }
+    if !differs.is_empty() { text.push("\n") }
+    for line in differs { text.push("\n  ${red("●")} $line") }
+    if !same.is_empty() {
+        text.push("\n\n  Touched, but back to the original:")
+        for file in same { text.push("\n  ${dim("○")}    $file") }
+        text.push("\n\n  ${dim("git restore ${same[0]} forgets a touch")}")
+    }
+    if differs.is_empty() && same.is_empty() { text.push("\n\n  ${green("●")} clean") }
+    show(.None, text)?
+}
+
+/// The branch of the main folder.
+fn trunk(main: Tree) -> str { if main.branch.is_empty() { "HEAD" } else { main.branch.clone() } }
+
+/// The name to show and to give to `rm`: the folder's, or the whole path when two share it.
+fn named(tree: Tree, all: Vec<Tree>) -> str {
+    let twins: u64 = 0
+    for other in all.view_of()[1..all.len()] { if leaf(other.path) == leaf(tree.path) { twins += 1 } }
+    if twins > 1 { tree.path.clone() } else { leaf(tree.path) }
+}
+
+pub fn list() needs { Machine } fails { Failed } {
+    let all = trees(".")?
+    let main = all[0].clone()
+    let watched = watched()
+    let names = [named(tree, all) for tree in all.view_of()[1..all.len()]]
+    let states: Vec<str> = []
+    let weights: Vec<Weight> = []
+    for i in 1..all.len() {
+        let tree = all[i].clone()
+        let there = exists(tree.path)
+        let edits = if there { changed(tree.path)?.len() } else { 0 }
+        let weight = if there { weigh(main.path, tree.path) } else { Weight {} }
+        if !watched {
+            let state = if !there { "\tgone" } else if tree.locked { "\tlocked" } else { "" }
+            say("${names[i - 1]}\t${tree.branch}\t$edits\t${weight.fresh}$state")?
+        }
+        states.push(if !there { "" } else if edits == 0 { "clean" } else { "$edits changed" })
+        weights.push(move weight)
+    }
+    if !watched { return }
+
+    let wide: u64 = 0
+    let state_wide: u64 = 0
+    for name in names { wide = std.num.max(wide, long(name)) }
+    for state in states { state_wide = std.num.max(state_wide, state.len()) }
+    let text = "${bold("┃")} ${bold(trunk(main))}${pad("", std.num.max(wide + 5, long(trunk(main)) + 3) - long(trunk(main)))}${dim(short(main.path))}"
+    if !names.is_empty() { text.push("\n${bold("┃")}") }
+    let total = Weight {}
+    for i in 0..names.len() {
+        let joint = if i + 1 == names.len() { "┗" } else { "┣" }
+        let name = "${bold(names[i])}${pad("", wide + 3 - long(names[i]))}"
+        if states[i].is_empty() {
+            text.push("\n${bold("$joint━━")}${dim("○ ${pad(names[i], wide + 3)}the folder is gone, git worktree prune forgets it")}")
+            continue
+        }
+        let locked = all[i + 1].locked
+        let bud = if locked { "◆" } else { "●" }
+        text.push(if states[i] == "clean" { "\n${bold("$joint━━")}${green(bud)} " } else { "\n${bold("$joint━")}${red("━$bud")} " })
+        let cost = "+${size(weights[i].fresh)}"
+        text.push("$name${pad(states[i], state_wide + 3)}${if weights[i].fresh == 0 { dim(cost) } else { red(cost) }}${if locked { "   locked" } else { "" }}")
+        total.all += weights[i].all
+        total.fresh += weights[i].fresh
+    }
+    if states.any({ state => !state.is_empty() }) { text.push("\n\n  Looks like ${bold(size(total.all))}. Costs ${bold(size(total.fresh))}.") }
+    show(.None, text)?
+}
+
+/// What would be lost with the folder. Commits stay in the branch, but one that is nowhere else deserves the warning.
+fn losses(main: str, tree: Tree) -> Vec<str> needs { Machine } fails { Failed } {
+    let found: Vec<str> = []
+    if tree.locked { found.push("locked, another session may be using it") }
+    let edits = changed(tree.path)?
+    if !edits.is_empty() { found.push("${count(edits.len(), "changed file", "changed files")}, not committed") }
+    let others = if tree.branch.is_empty() { "--branches" } else { "--exclude=${tree.branch}" }
+    let only = git(tree.path, ["rev-list", "--count", "HEAD", "--not", "--remotes", others, "--branches"])?.trim().clone()
+    if only != "0" { found.push(if only == "1" { "1 commit that exists nowhere else" } else { "$only commits that exist nowhere else" }) }
+    let skip = skipped(main)
+    for entry in ignored(tree.path)? {
+        // ponytail: a folder that both have is a cache for us; a file of yours that landed in one goes unnoticed.
+        let stat = io(try std.sys.Fs.stat("${tree.path}/$entry"))?
+        let known = exists("$main/$entry") && !within(entry, skip) && (!(stat.kind is .File) || same("$main/$entry", stat))
+        if !known && !entry.ends_with(".DS_Store") { found.push("$entry, ignored by git and only here") }
+    }
+    found
+}
+
+pub fn rm(name: str, force: bool) needs { Machine } fails { Failed } {
+    let all = trees(".")?
+    let main = all[0].path.clone()
+    let given = real(name) ?? name.clone()
+    let hits = [tree.clone() for tree in all.view_of()[1..all.len()] if leaf(tree.path) == name || tree.path == given || tree.path == name]
+    if hits.is_empty() { fail Failed { why: "No worktree is called $name." } }
+    if hits.len() > 1 { fail Failed { why: "More than one worktree is called $name. Give the path:\n\n  ${std.text.join([tree.path.clone() for tree in hits], "\n  ")}" } }
+    let tree = hits[0].clone()
+    let there = exists(tree.path)
+    if !force && there {
+        let lost = losses(main, tree)?
+        if !lost.is_empty() {
+            let points = std.text.join(["  ${red("●")} $loss" for loss in lost], "\n")
+            fail Failed { why: "${bold("${leaf(tree.path)} is still alive.")} Cutting it would lose:\n\n$points\n\n  Save them first, or cut anyway with ${bold("--force")}" }
+        }
+    }
+    let back = if there { weigh(main, tree.path).fresh } else { 0 }
+    // git checks that it is a worktree of this repository, and removes links without following them.
+    git(main, ["worktree", "remove", "--force", "--force", tree.path.clone()])?
+    if parent(tree.path) == home_of_trees(main) { tidy(parent(tree.path)) }
+    let branch = if tree.branch.is_empty() { "" } else { "\nThe git branch ${bold(tree.branch)} is still there." }
+    show(.Stump, "${bold(leaf(tree.path))} is cut. ${size(back)} came back.$branch")?
+}
+
+// ---------------------------------------------------------------- sync
+
+/// The file that marks a folder made by `sync`. Without it `sync` deletes nothing: `bloodtree sync game ~` would take the home folder.
+priv const MARK: str = ".bloodtree"
+
+pub struct Copied { files: u64 = 0, bytes: u64 = 0 }
+
+pub fn sync(from: str, to: str, keep: Vec<str>) needs { Machine } fails { Failed } {
+    let source = real(from)?
+    io(try std.sys.Fs.make_dir_all(to))?
+    let target = real(to)?
+    if inside(source, target) || inside(target, source) { fail Failed { why: "One folder is inside the other: $source and $target" } }
+    if !exists("$target/$MARK") && !io(try std.sys.Fs.list(target))?.is_empty() {
+        fail Failed { why: "$target has files and bloodtree sync did not make it. Delete it first." }
+    }
+    io(try std.sys.write_text("$target/$MARK", source))?
+    let copied = Copied {}
+    mirror(source, target, keep, mut copied)?
+    if copied.files > 0 {
+        std.sys.Stdio.eprintln("This disk can't share blocks, or $target is on another one: copied ${count(copied.files, "file", "files")}, ${size(copied.bytes)}")
+    }
+}
+
+fn mirror(from: str, to: str, keep: Vec<str>, mut copied: Copied) needs { Machine } fails { Failed } {
+    let entries = io(try std.sys.Fs.list(from))?
+    let wanted = Set.new<str>()
+    for entry in entries { wanted.insert(entry.name.clone()) }
+    for old in io(try std.sys.Fs.list(to))? {
+        if !wanted.contains(old.name) && old.name != MARK && !kept(old.name, keep) { io(try std.sys.Fs.remove_tree("$to/${old.name}"))? }
+    }
+    for entry in entries {
+        let source = "$from/${entry.name}"
+        let target = "$to/${entry.name}"
+        let before = try std.sys.Fs.stat(target)
+        if entry.name == MARK || before.is_ok() && kept(entry.name, keep) { continue }
+        let stat = io(try std.sys.Fs.stat(source))?
+        if before is .Ok(old) {
+            // As rsync does: size and date.
+            if stat.kind is .File && old.kind is .File && old.len == stat.len && old.modified == stat.modified { continue }
+            if !(stat.kind is .Dir && old.kind is .Dir) { io(try std.sys.Fs.remove_tree(target))? }
+        }
+        if stat.kind is .Dir {
+            if std.os.target() is .MacOs && before.is_err() && clone(source, target)? { continue }
+            io(try std.sys.Fs.make_dir_all(target))?
+            mirror(source, target, keep, mut copied)?
+        } else if stat.kind is .File | .Symlink && !clone(source, target)? {
+            copied.bytes += io(try std.sys.Fs.copy_file_with(source, target, std.sys.CopyOptions {}))?
+            copied.files += 1
+            keep_date(stat, target)?
+        }
+    }
+}
+
+fn kept(name: str, keep: Vec<str>) -> bool {
+    keep.any({ rule => if rule.starts_with("*") { name.ends_with(rule[1..rule.len()]) } else { name == rule } })
+}
+
+// ---------------------------------------------------------------- command line
+
+priv const VERSION: str = "0.2.0"
+
+fn help() -> str {
+    let rows = [
+        ("new    ", "<name> [base]   grow a worktree"),
+        ("list   ", "                every branch on this trunk"),
+        ("status ", "                what changed in this one"),
+        ("rm     ", "<name>          cut it off, the git branch stays"),
+        ("adopt  ", "                turn a plain worktree into one"),
+        ("sync   ", "<from> <to>     mirror a folder without copying it"),
+        ("setup  ", "                hook into git and your agents"),
+    ]
+    let lines = ["${red(verb)}$what" for (verb, what) in rows]
+    "${bold("bloodtree")} ${dim(VERSION)}\nWorktrees that share blood with your main folder.\n\n${std.text.join(lines, "\n")}"
+}
+
+/// The picture of a worktree that just grew. `since`: when the command started.
+fn portrait(grown: Grown, since: u64) -> str needs { Machine } fails { Failed } {
+    let weight = weigh(trees(grown.path)?[0].path, grown.path)
+    let tenths = (std.sys.Clock.now() - since) / 100_000_000
+    let text = "${red("●")} ${bold(leaf(grown.path))} grew from ${grown.from} at ${grown.commit}
+
+  ${green(size(weight.all - weight.fresh))} shared, ${green(size(weight.fresh))} new on disk, ${tenths / 10}.${tenths % 10} s"
+    if !grown.carried.along.is_empty() { text.push("\n\n  came along   ${fit(grown.carried.along)}") }
+    let reasons: Vec<str> = []
+    for (_, why) in grown.carried.left { if !reasons.contains(why) { reasons.push(why.clone()) } }
+    for i in 0..reasons.len() {
+        let these = [name.clone() for (name, why) in grown.carried.left if why == reasons[i]]
+        let label = if i == 0 { "left behind  " } else { "             " }
+        text.push("${if i == 0 && grown.carried.along.is_empty() { "\n\n" } else { "\n" }}  $label${fit(these)} ${dim("(${reasons[i]})")}")
+    }
+    text
+}
+
+/// Names side by side in 42 columns, and how many more there are.
+fn fit(names: Vec<str>) -> str {
+    let out = names[0].clone()
+    for i in 1..names.len() {
+        if long(out) + 2 + long(names[i]) > 42 { return "$out  +${names.len() - i}" }
+        out.push("  ${names[i]}")
+    }
+    out
+}
+
+/// `path` as one would type it from here.
+fn typed(path: str) -> str needs { Machine } fails { Failed } {
+    let near = std.path.relative(real(".")?, real(path)?)
+    for c in near.chars() { if c == ' ' || c == '\'' || c == '$' || c == '(' || c == '&' { return quoted(near) } }
+    near
+}
+
+/// Where the agent that called our hook is: it says so in JSON, on standard input.
+fn agent_dir() -> str needs { Machine } {
+    if std.sys.Stdio.is_tty(0) { return "." }
+    let said = try { std.sys.Stdio.read_all_bytes(16_777_216)?.to_str()? } catch { _ => return "." }
+    let told = std.json.Value.parse(said) ?? return "."
+    if text_at(told, "cwd") is .Some(dir) && !dir.is_empty() { return dir }
+    if told.get_view("workspacePaths") is .Some(paths) && paths.at_view(0) is .Some(first) { return first.as_str() ?? "." }
+    "."
+}
+
+fn text_at(value: std.json.Value, key: str) -> Option<str> { if value.get_view(key) is .Some(found) { found.as_str() } else { .None } }
+
+/// Where this program is, so that hooks find it without a PATH.
+fn myself() -> str needs { Machine } fails { Failed } {
+    (std.os.self_path() ?? fail Failed { why: "bloodtree could not find its own path" }).replace("\\", "/")
+}
+
+fn run(args: Vec<str>) needs { Machine } fails { Failed } {
+    let since = std.sys.Clock.now()
+    let n = args.len()
+    let verb = if n > 0 { args[0].clone() } else { "help" }
+    if n < 2 && (verb == "help" || verb == "--help" || verb == "-h") {
+        show(.Tree, help())?
+    } else if verb == "--version" && n == 1 {
+        say("bloodtree $VERSION")?
+    } else if verb == "new" && (n == 2 || n == 3) {
+        let grown = new(myself()?, args[1], if n == 3 { .Some(args[2].clone()) } else { .None })?
+        if watched() { show(.Tree, "${portrait(grown, since)?}\n\n  ${bold("cd ${typed(grown.path)?}")}")? } else { say(grown.path)? }
+    } else if verb == "list" && n == 1 {
+        list()?
+    } else if verb == "status" && n == 1 {
+        status()?
+    } else if verb == "rm" && (n == 2 || n == 3 && args[2] == "--force") {
+        rm(args[1], n == 3)?
+    } else if verb == "adopt" && n == 1 {
+        if adopt(myself()?, ".", false)? is .Some(grown) && watched() { show(.Tree, portrait(grown, since)?)? }
+    } else if verb == "adopt" && n == 2 && args[1] == "--hook" {
+        let _ = try adopt(myself()?, agent_dir(), true) // whatever goes wrong, the worktree stays a plain one
+    } else if verb == "sync" && n >= 3 && n % 2 == 1 {
+        let keep: Vec<str> = []
+        for i in 3..n {
+            if i % 2 == 0 { keep.push(args[i].clone()) } else if args[i] != "--keep" { fail Failed { why: "" } }
+        }
+        sync(args[1], args[2], keep)?
+    } else if verb == "setup" && (n == 1 || n == 2 && args[1] == "--undo") {
+        setup(myself()?, n == 2)?
+    } else if verb == "git-wrote" && n >= 3 {
+        git_wrote(args[1], args[2], if n > 3 { args[3].clone() } else { "" })?
+    } else {
+        fail Failed { why: "" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Disk, std.mem.Arena } {
+        try { run(std.os.args())?; 0 } catch {
+            Failed { why } => {
+                let said = paint(if why.is_empty() { help() } else { "${red("✕")} $why" }, ink(2))
+                std.sys.Stdio.eprintln(if std.sys.Stdio.is_tty(2) { "\n$said\n" } else { said })
+                1
+            },
+        }
+    }
+}

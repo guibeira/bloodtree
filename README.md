@@ -1,0 +1,89 @@
+# bloodtree
+
+Git worktrees that share blood with your main folder.
+
+`git worktree add` writes every file again and leaves out what git ignores, so each worktree costs a full checkout, then an install, then a
+build. A bloodtree is an ordinary git worktree made of copy-on-write clones: it is born with `node_modules`, `target` and `.env` already in
+it, and it only spends disk on what changes.
+
+```
+new    <name> [base]   grow a worktree
+list                   every branch on this trunk
+status                 what changed in this one
+rm     <name>          cut it off, the git branch stays
+adopt                  turn a plain worktree into one
+sync   <from> <to>     mirror a folder without copying it
+setup                  hook into git and your agents
+```
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sergiofilhowz/bloodtree/master/install.sh | sh
+bloodtree setup
+```
+
+The installer downloads one file from the latest release, checks its SHA-256 and puts it in `~/.local/bin`.
+
+| | shares blocks on | proven by |
+|---|---|---|
+| macOS 15+, Apple Silicon | APFS | `test.sh` |
+| Linux, x86-64 | Btrfs, XFS with reflink | `smoke-linux.sh`, in Docker: Btrfs shares, ext4 doesn't |
+| Windows, x86-64 | ReFS, Dev Drive (Windows 11 24H2) | `smoke-wine.sh`, in Wine: all but the clones, which never ran on a real Windows |
+
+Where the disk can't share blocks (ext4, NTFS), or the worktree would be on another disk, `new` refuses and `sync` copies and says so.
+`git worktree add` still makes its full copy there, and the hooks below leave it as git made it.
+
+## With git and your agents
+
+`bloodtree setup` makes every worktree a bloodtree, whoever creates it:
+
+| | how |
+|---|---|
+| `git worktree add`, Claude Code | a `post-checkout` hook in your global git settings, which needs git 2.54 |
+| Codex | a `SessionStart` hook in `~/.codex/hooks.json`; Codex asks you to trust it: run `/hooks` in it |
+| Antigravity | a `SessionStart` hook in `~/.gemini/config/hooks.json` |
+| Pi | an extension in `~/.pi/agent/extensions` |
+
+It also gives them a short skill, in `~/.agents/skills` and `~/.claude/skills`. What was in those files stays as it was, a file it can't
+read is refused by name, and `bloodtree setup --undo` takes out only what it put in. An app that brings an older git of its own doesn't run
+the git hook: there, `bloodtree adopt` inside the worktree does the same.
+
+For scripts, without a terminal: `new` prints only the path, `list` prints name, branch, changed files, bytes and state (`locked`, `gone`)
+split by tabs, and `status` prints what `git status --porcelain` does, with ` = file` for the touched ones.
+
+## How it works
+
+Each file is a clone of the main folder's: both use the same blocks on the disk, and the system splits a file where it is first written.
+`new` clones what the main folder has and lets git rewrite only what differs from the base commit, so uncommitted changes don't come along.
+Writing in a worktree never changes the main folder: the tests try 27 ways to do it and compare every file, date and permission after each.
+
+- Worktrees go to `../<repository>.trees/<name>`. `git config bloodtree.dir <folder>` picks another place, relative to the main folder.
+- What git ignores comes along, except for `git config --add bloodtree.skip <folder>`.
+- Some folders remember their old path and are left behind: Python environments (`pyvenv.cfg`), CMake builds (`CMakeCache.txt`) and SwiftPM's
+  `.build`. So is an ignored folder with a link into the main folder. A tracked link like that makes `new` refuse.
+- `adopt` replaces only the files that hold the same bytes as the main folder's. An edited file is never touched.
+- `rm` refuses when something would be lost: changes, commits that are nowhere else, ignored files that are only there. `--force` cuts anyway.
+- `sync` only deletes inside folders it made. `--keep <name or *.ext>` leaves alone what the target already has by that name.
+- A program that writes to the main folder by its absolute path still changes it.
+
+### The numbers
+
+A file counts as new when its size or its date is not the main folder's. A big file edited in place still shares most of its blocks, so the
+real cost can only be lower than what `list` says. `Looks like` and `Costs` both add up the worktrees, without the main folder. `du` and
+Finder show the full size of every clone, so only the free space of the disk confirms it. A file deleted from the main folder gives its
+space back when no worktree uses it any more.
+
+### Touched
+
+git compares contents, so a file edited and then undone by hand leaves `git status`. `bloodtree status` still shows it, until git writes it
+again (`restore`, `checkout`, `reset --hard`) or a commit takes it. For that, `new` sets hooks in the worktree alone, through
+`extensions.worktreeConfig`. They need git 2.54, and keep the path of the program: if it moves, those worktrees stop clearing the mark.
+Dates are compared in seconds, so an edit in the same second git wrote may escape. Not on Windows.
+
+## Building
+
+Written in [Blood](https://github.com/anomalyco/blood) 0.0.23. `./test.sh` compiles and tests; `./dist.sh` makes the three programs and their
+sums, from a Mac, with [Zig](https://ziglang.org/download) 0.17.1 in `$ZIG` or in the PATH. Blood 0.0.23 can't make one for Intel Macs.
+
+MIT
