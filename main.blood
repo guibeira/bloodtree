@@ -888,9 +888,8 @@ priv const VERSION: str = "0.2.0"
 fn help() -> str {
     let rows = [
         ("new    ", "<name> [base]   grow a worktree"),
-        ("new    ", "<name> [base] --overlay <seed>   use a frozen Linux build directory"),
-        ("overlay", " [seed]         mount a Linux build cache and print its path"),
-        ("unmount", "                detach this worktree's build cache"),
+        ("overlay", " [seed]         mount a build cache, on Linux"),
+        ("unmount", "                detach that build cache"),
         ("list   ", "                every branch on this trunk"),
         ("status ", "                what changed in this one"),
         ("rm     ", "<name>          cut it off, the git branch stays"),

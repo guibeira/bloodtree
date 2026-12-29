@@ -8,9 +8,8 @@ it, and it only spends disk on what changes.
 
 ```
 new    <name> [base]   grow a worktree
-new    <name> [base] --overlay <seed>   check out a worktree with a Linux build overlay
-overlay [seed]         mount or reuse the current worktree's build directory and print its path
-unmount                detach the build directory and keep the private changes
+overlay [seed]         mount a build cache, on Linux
+unmount                detach that build cache
 list                   every branch on this trunk
 status                 what changed in this one
 rm     <name>          cut it off, the git branch stays
