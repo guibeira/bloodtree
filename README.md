@@ -34,12 +34,14 @@ The installer downloads one file from the latest release, checks its SHA-256 and
 | Linux, x86-64 | Btrfs, XFS with reflink | `smoke-linux.sh`, in Docker: Btrfs shares, ext4 doesn't |
 | Windows, x86-64 | ReFS, Dev Drive (Windows 11 24H2) | `smoke-windows.sh`, on Windows Server 2025: ReFS shares, NTFS doesn't |
 
-Where the disk can't share blocks (ext4, NTFS), or the worktree would be on another disk, plain `new` refuses and `sync` copies and says so.
-`git worktree add` still makes its full copy there, and the hooks below leave it as git made it.
+`new` and `adopt` first try to share a file between the actual source and destination.
+If that fails on Linux, they use the repository's frozen build directory when configured.
+Without one, `new` refuses and the automatic hook leaves plain worktrees alone.
+`sync` still copies and says so when it cannot share blocks.
 
 ## Linux build overlays on ext4
 
-Use `--overlay` to share a frozen build directory. Git checks out the source files normally.
+Set `bloodtree.overlaySeed` once in the local Git config. Git checks out the source files normally.
 Bloodtree mounts the build directory separately with `fuse-overlayfs`. Each worktree sees the same
 initial files and writes to a private layer. Editing an existing file can copy its full contents.
 Ignored files such as `.env` stay in the main checkout. This mode needs Linux, access to `/dev/fuse`,
@@ -50,22 +52,33 @@ of all its overlays, even while unmounted. Never use the output directory of a r
 Use a new seed for a new toolchain or profile. Tools that write through absolute paths or symlinks
 can still write outside the overlay.
 
-For a Cargo project, run the following from its main checkout. Choose a fresh directory for the
-seed and use the same build flags in both worktrees.
+For a Cargo project, prepare the seed once from the main checkout. Use the same build flags in both
+worktrees. Relative seed paths resolve from the main checkout.
 
 ```sh
 set -eu
 seed=$(mktemp -d "$HOME/build-seed.XXXXXXXX")
 CARGO_BUILD_BUILD_DIR="$seed" cargo build --release --locked
-tree=$(bloodtree new experiment --overlay "$seed")
+git config --local bloodtree.overlaySeed "$seed"
+```
+
+Then run `bloodtree new experiment`. When it mounts an overlay, the terminal shows the Cargo
+command with the correct build directory. Bloodtree leaves your shell and Cargo configuration
+alone. In a script on ext4, capture the paths explicitly.
+
+```sh
+set -eu
+tree=$(bloodtree new experiment)
 cd "$tree"
 build=$(bloodtree overlay)
 CARGO_BUILD_BUILD_DIR="$build" cargo build --release --locked
 ```
 
-Keep final Cargo targets separate per checkout. For an existing linked worktree, run
-`build=$(bloodtree overlay "$seed")` once inside it. Run `bloodtree overlay` again to obtain
-the path after a reboot or `bloodtree unmount`. A mount remains active until unmounted.
+Keep final Cargo targets separate per checkout. Run `bloodtree adopt` in an existing linked
+worktree. After a reboot or `bloodtree unmount`, `adopt` reopens the original layer, even if
+the default seed has changed. `bloodtree overlay` also reopens it and prints the path.
+For a one-off override use `bloodtree new experiment --overlay "$seed"`. Remove the default with
+`git config --local --unset bloodtree.overlaySeed`. A mount remains active until unmounted.
 Use the returned directory only for disposable build files. The private layer lives in a
 `.bloodtree-*` directory alongside the seed. The worktree's Git administrative directory
 holds the link to it. The sizes in `bloodtree list` cover only the checkout.

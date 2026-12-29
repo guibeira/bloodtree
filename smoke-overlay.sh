@@ -50,7 +50,19 @@ test ! -e "$root/repo.trees/failed"
 test -z "$(find "$root" -name '.bloodtree-*' -print)"
 echo "ok: invalid seeds roll back the worktree and branch"
 
-one=$("$bt" new one HEAD~1 --overlay "$seed")
+mkdir target
+git config --local bloodtree.overlaySeed target
+reject "$bt" new live
+reject git rev-parse --verify refs/heads/live
+test ! -e "$root/repo.trees/live"
+rmdir target
+git config --local bloodtree.overlaySeed '../frozen build'
+reject env PATH="$root/fail:$PATH" "$bt" new auto-failure
+reject git rev-parse --verify refs/heads/auto-failure
+test ! -e "$root/repo.trees/auto-failure"
+one=$("$bt" new one HEAD~1)
+mountpoint -q "$(cat "$(git -C "$one" rev-parse --absolute-git-dir)/bloodtree.overlay")/view"
+git config --local bloodtree.overlaySeed "$root/other"
 two=$("$bt" new two --overlay "$seed")
 test "$(cat "$one/tracked")" = first
 test "$(cat "$two/tracked")" = second
@@ -74,6 +86,8 @@ echo "ok: independent worktrees, changes and whiteouts"
 cd "$one"
 "$bt" unmount
 test ! -e "$a/object"
+"$bt" adopt
+mountpoint -q "$a"
 test "$("$bt" overlay)" = "$a"
 test "$(cat "$a/object")" = private
 test ! -e "$a/obsolete"
@@ -117,7 +131,12 @@ echo "ok: remount, busy removal, offline files and cleanup"
 git worktree add -q -b existing ../existing
 cd ../existing
 reject "$bt" overlay
-view=$("$bt" overlay "$seed")
+git config --local bloodtree.overlaySeed "$seed"
+echo local >tracked
+"$bt" adopt --hook
+test "$(cat tracked)" = local
+git restore tracked
+view=$("$bt" overlay)
 test "$(cat "$view/object")" = original
 "$bt" unmount
 mv "$seed" "$root/replaced"
@@ -128,3 +147,9 @@ cd "$root/repo"
 test ! -e "${view%/view}"
 test "$(git worktree list | wc -l)" -eq 1
 echo "ok: attach to existing worktrees, refuse a replaced base"
+
+git config --local --unset bloodtree.overlaySeed
+reject "$bt" new without-seed
+grep -q 'bloodtree.overlaySeed' "$root/out"
+test ! -e "$root/repo.trees/without-seed"
+echo "ok: automatic overlays, explicit overrides and no implicit live base"

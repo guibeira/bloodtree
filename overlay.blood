@@ -5,6 +5,16 @@ namespace bloodtree
 
 priv const OVERLAY: str = "bloodtree.overlay"
 
+/// Only the repository owner can designate a frozen build. A live target/
+/// changes during builds, so it cannot safely serve as a lower layer.
+fn overlay_seed(main: str) -> Option<str> needs { Machine } {
+    if !(std.os.target() is .Linux) { return .None }
+    let values = items(git(main, ["config", "--local", "-z", "--get", "bloodtree.overlaySeed"]) ?? "")
+    if values.is_empty() { return .None }
+    let path = values[0].clone()
+    .Some(if std.path.is_abs(path) { path.clone() } else { "$main/$path" })
+}
+
 fn helper(name: str, args: [str]) -> str needs { Machine } fails { Failed } {
     let cmd = std.sys.command(name)
     for arg in args { cmd.args.push(arg.clone()) }
