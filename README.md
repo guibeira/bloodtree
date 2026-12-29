@@ -45,7 +45,7 @@ Set `bloodtree.overlaySeed` once in the local Git config. Git checks out the sou
 Bloodtree mounts the build directory separately with `fuse-overlayfs`. Each worktree sees the same
 initial files and writes to a private layer. Editing an existing file can copy its full contents.
 Ignored files such as `.env` stay in the main checkout, and `new` names them on standard error. This mode needs Linux, access to `/dev/fuse`,
-`fuse-overlayfs` and `fusermount3` on PATH, and a writable parent for the seed. No setup hook is needed.
+`fuse-overlayfs`, `fusermount3` and GNU coreutils on PATH, and a writable parent for the seed. No setup hook is needed.
 On Ubuntu, AppArmor may let `fusermount3` mount only in your home, `/mnt`, `/media` and `/tmp`: keep the seed in one of them.
 
 Start with a **trusted, dedicated seed outside the checkouts**. Keep it unchanged for the lifetime
@@ -79,13 +79,16 @@ CARGO_BUILD_BUILD_DIR="$build" cargo build --release --locked
 Keep final Cargo targets separate per checkout. Run `bloodtree adopt` in an existing linked
 worktree. The first overlay of an existing checkout gives its files new dates, in the same order, also
 to the ones that git ignores. Otherwise Cargo, which compares dates, can take an older checkout for
-already built. After a reboot or
+already built. Tracked hard links prevent adoption because changing their dates would affect other files.
+After a reboot or
 `bloodtree unmount`, `adopt` reopens the original layer, even if the default seed has changed.
 `bloodtree overlay` also reopens it and prints the path. Both also remount it if `fuse-overlayfs`
 was killed. While unmounted, the build path is read-only, so a build that uses it stops at once.
 For a one-off override use `bloodtree new experiment --overlay "$seed"`. Remove the default with
 `git config --local --unset bloodtree.overlaySeed`. A mount remains active until unmounted.
-Use the returned directory only for disposable build files. The private layer lives in a
+Use the returned directory only for disposable build files. Keep `bloodtree.dir` outside the seed.
+Since an overlay brings no ignored files into the checkout, `rm` treats ignored folders there as local work
+even when the main checkout has a folder with the same name. The private layer lives in a
 `.bloodtree-*` directory alongside the seed. The worktree's Git administrative directory
 holds the link to it. The sizes in `bloodtree list` cover only the checkout.
 
@@ -115,15 +118,15 @@ split by tabs, and `status` prints what `git status --porcelain` does, with ` = 
 
 ## How it works
 
-Each file is a clone of the main folder's: both use the same blocks on the disk, and the system splits a file where it is first written.
+With reflinks each file is a clone of the main folder's: both use the same blocks on the disk, and the system splits a file where it is first written.
 `new` clones what the main folder has and lets git rewrite only what differs from the base commit, so uncommitted changes don't come along.
 Writing in a worktree never changes the main folder: the tests try 27 ways to do it and compare every file, date and permission after each.
 
 - Worktrees go to `../<repository>.trees/<name>`. `git config bloodtree.dir <folder>` picks another place, relative to the main folder.
-- What git ignores comes along, except what `bloodtree.skip` names: see [What stays behind](#what-stays-behind).
+- With reflinks, what git ignores comes along, except what `bloodtree.skip` names: see [What stays behind](#what-stays-behind).
 - Some folders remember their old path and are left behind: Python environments (`pyvenv.cfg`), CMake builds (`CMakeCache.txt`) and SwiftPM's
   `.build`. So is an ignored folder with a link into the main folder. A tracked link like that makes `new` refuse.
-- `adopt` replaces only the files that hold the same bytes as the main folder's. An edited file is never touched.
+- With reflinks, `adopt` replaces only files that hold the same bytes as the main folder's. [Build overlays](#linux-build-overlays-on-ext4) preserve file contents and refresh dates.
 - `rm` refuses when something would be lost: changes, commits that are nowhere else, ignored files that are only there. `--force` cuts anyway.
 - `sync` only deletes inside folders it made. `--keep <name or *.ext>` leaves alone what the target already has by that name.
 - A program that writes to the main folder by its absolute path still changes it.

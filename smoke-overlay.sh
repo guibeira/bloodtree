@@ -58,7 +58,25 @@ reject "$bt" new live
 reject git rev-parse --verify refs/heads/live
 test ! -e "$root/repo.trees/live"
 rmdir target
+git config --local bloodtree.overlaySeed .
+reject "$bt" new root-seed
+reject git rev-parse --verify refs/heads/root-seed
+test ! -e "$root/repo.trees/root-seed"
+test "$(cat .env)" = ignored
+git worktree add -q -b sibling ../sibling
+reject "$bt" new sibling-seed --overlay "$root/sibling"
+reject git rev-parse --verify refs/heads/sibling-seed
+git worktree remove ../sibling
+test -z "$(find "$root" -name '.bloodtree-*' -print)"
 git config --local bloodtree.overlaySeed '../frozen build'
+ln -s "$seed" "$root/alias"
+git config --local bloodtree.dir '../alias/nested/trees'
+reject "$bt" new into-seed
+grep -q 'outside the frozen build' "$root/out"
+test ! -e "$seed/nested"
+git config --local --unset bloodtree.dir
+rm "$root/alias"
+echo "ok: the worktree destination never writes into the frozen build"
 reject env PATH="$root/fail:$PATH" "$bt" new auto-failure
 reject git rev-parse --verify refs/heads/auto-failure
 test ! -e "$root/repo.trees/auto-failure"
@@ -118,6 +136,7 @@ cd "$one"
 "$bt" unmount
 git restore tracked
 # A build with the old path must fail at once and not start from zero in the bare folder.
+# shellcheck disable=SC2016
 reject sh -c 'echo unsaved > "$1/offline"' sh "$a"
 chmod u+w "$a"
 echo unsaved > "$a/offline"
@@ -197,9 +216,9 @@ old_checkout() {
     touch -d 2010-01-01 ../seed/object
     "$bt" adopt
     # A build tool compares dates: everything here must be newer than what the seed was built from.
-    test file -nt ../seed/object
-    test untracked -nt ../seed/object
-    test gen/source -nt ../seed/object
+    env test file -nt ../seed/object
+    env test untracked -nt ../seed/object
+    env test gen/source -nt ../seed/object
     # In the same order, or make would take an old build of this worktree for a new one. Not the shell's test, which may skip ns.
     env test gen/built -nt gen/source
     test ! ../outside -nt ../seed/object
@@ -212,6 +231,24 @@ old_checkout() {
     echo "ok: a checkout older than the seed is not taken for built"
 }
 
+hard_link() {
+    fresh hard_link
+    git worktree add -q -b old ../old
+    cd ../old
+    echo keep > .bloodtree-adopt
+    ln -f ../repo/file file
+    touch -d 2001-01-01 ../repo/file
+    before=$(stat -c %y ../repo/file)
+    reject "$bt" adopt
+    grep -q 'tracked hard link' "$root/out"
+    test "$(stat -c %y ../repo/file)" = "$before"
+    test "$(cat .bloodtree-adopt)" = keep
+    rm .bloodtree-adopt
+    test ! -e "$(git rev-parse --absolute-git-dir)/bloodtree.overlay"
+    no_slots
+    echo "ok: adopt leaves a tracked hard link and the probe name alone"
+}
+
 stopped() {
     # Killed while it gives the checkout new dates, which starts by asking git for the files.
     fresh stopped
@@ -220,12 +257,13 @@ stopped() {
     touch -d 2001-01-01 file
     touch -d 2010-01-01 ../seed/object
     mkdir "$here/kill"
+    # shellcheck disable=SC2016
     printf '#!/bin/sh\ncase "$*" in *ls-files*--recurse-submodules*) kill -9 $PPID; exit 1 ;; esac\nexec %s "$@"\n' "$(command -v git)" > "$here/kill/git"
     chmod +x "$here/kill/git"
     reject env PATH="$here/kill:$PATH" "$bt" adopt
     test ! file -nt ../seed/object
     "$bt" adopt
-    test file -nt ../seed/object
+    env test file -nt ../seed/object
     echo "ok: an adoption that was killed is finished by the next one"
 }
 
@@ -359,7 +397,7 @@ other_device() {
     # Only root can give the disk another device number, as a reboot may: look at what is kept to know the seed by.
     fresh other_device
     one=$("$bt" new one)
-    test "$(cat "$(slot_of "$one")/identity")" = "$(stat -c %i:%W ../seed)"
+    test "$(cat "$(slot_of "$one")/identity")" = "$(LC_ALL=C TZ=UTC0 stat -c %i:%w ../seed)"
     echo "ok: the seed is not known by its device number"
 }
 
@@ -415,6 +453,13 @@ nested() {
 at_once() {
     fresh at_once
     one=$("$bt" new one)
+    admin=$(git -C "$one" rev-parse --absolute-git-dir)
+    (
+        flock -n 6
+        reject timeout 10 "$bt" rm one
+        grep -q 'Retry when the worktree is idle' "$root/out"
+    ) 6>"$admin/bloodtree.overlay.lock"
+    echo "ok: rm refuses to wait for an ongoing adoption"
     cd "$one"
     view=$("$bt" overlay)
     "$bt" unmount
@@ -451,15 +496,22 @@ left_behind() {
     mkdir node_modules
     echo module > node_modules/module
     git config --add bloodtree.skip a.local
+    git config --add bloodtree.skip missing.local
     one=$("$bt" new one 2>"$here/said")
     test -f "$one/file"
     test ! -e "$one/.env"
     grep -q '\.env.*node_modules' "$here/said"
+    grep -q 'nothing in the main folder matches missing.local' "$here/said"
     grep -qF "CARGO_BUILD_BUILD_DIR='$(slot_of "$one")/view'" "$here/said"
     reject grep -F a.local "$here/said"
+    mkdir "$one/node_modules"
+    echo local > "$one/node_modules/private"
+    reject "$bt" rm one
+    test "$(cat "$one/node_modules/private")" = local
+    echo "ok: rm preserves local files even when main has the same ignored folder"
     echo "ok: new says what an overlay leaves behind"
 }
 
-for case in old_checkout stopped no_mount submodule touch_marks link_into_main lost_layer moved_repo folder_gone stuck_checkout stuck_layer other_device sandbox dead_daemon nested at_once adopted_marks left_behind; do
+for case in old_checkout hard_link stopped no_mount submodule touch_marks link_into_main lost_layer moved_repo folder_gone stuck_checkout stuck_layer other_device sandbox dead_daemon nested at_once adopted_marks left_behind; do
     "$case"
 done

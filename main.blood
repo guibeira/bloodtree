@@ -123,16 +123,18 @@ fn clone(from: str, to: str) -> bool needs { Machine } fails { Failed } {
 fn clone_linux(from: str, to: str, mode: u32) -> bool needs { Machine } fails { Failed } {
     let source_path = cstr(from)?
     let target_path = cstr(to)?
+    let made = false
     try {
         let source = Disk.open(source_path, 0o2000000, 0)? // O_RDONLY | O_CLOEXEC
         defer { let _ = Disk.close(source) }
         let target = Disk.open(target_path, 0o2000301, mode)? // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+        made = true
         defer { let _ = Disk.close(target) }
         let _ = Disk.ioctl(target, 0x40049409, source)? // FICLONE
         true
     } catch {
         std.os.Errno { code } => {
-            let _ = try std.sys.Fs.remove(to)
+            if made { let _ = try std.sys.Fs.remove(to) }
             if code == 18 || code == 22 || code == 25 || code == 38 || code == 95 { return false } // EXDEV, EINVAL, ENOTTY, ENOSYS, EOPNOTSUPP
             fail Failed { why: "$from was not cloned (errno $code)" }
         },
@@ -306,10 +308,13 @@ fn grow(exe: str, name: str, base: Option<str>, requested: Option<str>) -> Grown
     let dir = home_of_trees(main)
     let path = "$dir/$name"
     if exists(path) { fail Failed { why: "$path already exists." } }
+    let configured = overlay_seed(main)
+    if configured is .Some(seed) { check_overlay_home(dir, seed)? }
+    if requested is .Some(seed) { check_overlay_home(dir, seed)? }
     io(try std.sys.Fs.make_dir_all(dir))?
     let overlay = requested.clone()
     if overlay is .None && !shares(main, dir, name)? {
-        overlay = overlay_seed(main)
+        overlay = configured
         if overlay is .None {
             let why = no_share(main, dir, all)?
             tidy(dir)
@@ -362,8 +367,7 @@ fn grow(exe: str, name: str, base: Option<str>, requested: Option<str>) -> Grown
 
 /// Whether `dir` can hold clones of the main folder's files: tries one.
 fn shares(main: str, dir: str, name: str) -> bool needs { Machine } fails { Failed } {
-    let probe = "$dir/.bloodtree-$name"
-    let _ = try std.sys.Fs.remove(probe)
+    let probe = "$dir/.bloodtree-$name-${std.sys.Clock.now()}"
     let shared = clone("${git_dir(main)?}/HEAD", probe)?
     let _ = try std.sys.Fs.remove(probe)
     shared
@@ -449,11 +453,11 @@ fn carry(main: str, path: str, all: Vec<Tree>) -> Carried needs { Machine } fail
 
 /// What the main folder's checkout has and one with an overlay doesn't get: all that git ignores.
 fn stays(main: str, path: str, all: Vec<Tree>) -> Carried needs { Machine } fails { Failed } {
-    let skip = skipped(main, main)?.paths
-    let carried = Carried {}
+    let skip = skipped(main, main)?
+    let carried = Carried { idle: skip.idle.clone() }
     for entry in ignored(main)? {
         let from = "$main/$entry"
-        if inside(path, from) || holds_tree(all, from) || within(entry, skip) || exists("$path/$entry") { continue }
+        if inside(path, from) || holds_tree(all, from) || within(entry, skip.paths) || exists("$path/$entry") { continue }
         carried.left.push((entry.clone(), "an overlay takes only the build"))
     }
     carried
@@ -774,10 +778,12 @@ fn losses(main: str, tree: Tree) -> Vec<str> needs { Machine } fails { Failed } 
     let only = git(tree.path, ["rev-list", "--count", "HEAD", "--not", "--remotes", others, "--branches"])?.trim().clone()
     if only != "0" { found.push(if only == "1" { "1 commit that exists nowhere else" } else { "$only commits that exist nowhere else" }) }
     let skip = skipped(main, tree.path)?.paths
+    // An overlay never brings ignored files from main. Even a matching folder can hold unique work.
+    let overlay = std.os.target() is .Linux && exists("${git_dir(tree.path)?}/$OVERLAY")
     for entry in ignored(tree.path)? {
         // ponytail: a folder that both have is a cache for us; a file of yours that landed in one goes unnoticed.
         let stat = io(try std.sys.Fs.stat("${tree.path}/$entry"))?
-        let known = exists("$main/$entry") && !within(entry, skip) && (!(stat.kind is .File) || same("$main/$entry", stat))
+        let known = !overlay && exists("$main/$entry") && !within(entry, skip) && (!(stat.kind is .File) || same("$main/$entry", stat))
         if !known {
             if !entry.ends_with(".DS_Store") { found.push("$entry, ignored by git and only here") }
             continue

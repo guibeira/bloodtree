@@ -15,6 +15,20 @@ fn overlay_seed(main: str) -> Option<str> needs { Machine } {
     .Some(if std.path.is_abs(path) { path.clone() } else { "$main/$path" })
 }
 
+/// Check the nearest existing parent before even creating the folder for the reflink probe.
+fn check_overlay_home(dir: str, seed: str) needs { Machine } fails { Failed } {
+    if !exists(seed) { return }
+    let folder = dir.clone()
+    while !folder.is_empty() && !exists(folder) {
+        let up = parent(folder)
+        if up == folder { return }
+        folder = up
+    }
+    if !folder.is_empty() && inside(real(folder)?, real(seed)?) {
+        fail Failed { why: "Keep bloodtree.dir outside the frozen build: $seed" }
+    }
+}
+
 fn helper(name: str, args: [str]) -> str needs { Machine } fails { Failed } {
     let cmd = std.sys.command(name)
     for arg in args { cmd.args.push(arg.clone()) }
@@ -103,7 +117,10 @@ fn attach(slot: str, seed: str) needs { Machine } fails { Failed } {
 }
 
 /// Its inode and birth date. Not its device number, which can be another one after a reboot.
-fn seed_id(seed: str) -> str needs { Machine } fails { Failed } { helper("stat", ["-c", "%i:%W", seed.clone()])?.trim().clone() }
+fn seed_id(seed: str) -> str needs { Machine } fails { Failed } {
+    // An inode may be reused in the same second. Keep the fractional part and a stable time zone.
+    helper("env", ["LC_ALL=C", "TZ=UTC0", "stat", "-c", "%i:%w", seed.clone()])?.trim().clone()
+}
 
 /// The note that the checkout still has to be renewed, so that one that is stopped halfway is finished the next time.
 priv const STALE: str = "stale"
@@ -119,11 +136,12 @@ fn renew(slot: str, checkout: str) needs { Machine } fails { Failed } {
     let others = [tree.path.clone() for tree in trees(checkout)? if tree.path != checkout]
     let found: Vec<(i64, str)> = []
     let missed: Vec<str> = []
-    dated(checkout, others, tracked, mut found, mut missed)
-    found.sort_by { a, b => a.0.cmp(b.0) }
+    dated(checkout, others, tracked, mut found, mut missed)?
+    // Newest first, so an interrupted pass never makes an old build newer than its source.
+    found.sort_by { a, b => b.0.cmp(a.0) }
     let at = std.sys.Clock.wall().ns
     for i in 0..found.len() {
-        if i > 0 && found[i].0 != found[i - 1].0 { at += 1 }
+        if i > 0 && found[i].0 != found[i - 1].0 { at -= 1 }
         let path = found[i].1.clone()
         let set = try std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: at } })
         if set is .Err(e) {
@@ -137,18 +155,20 @@ fn renew(slot: str, checkout: str) needs { Machine } fails { Failed } {
     io(try std.sys.Fs.remove("$slot/$STALE"))?
 }
 
-/// The files in `folder` with their dates. Not through links nor in other worktrees, whose files are not ours, and no hard link that
-/// git doesn't track: it belongs to the store of a package manager. `missed`: the folders that can't be read.
-fn dated(folder: str, others: Vec<str>, tracked: Set<str>, mut found: Vec<(i64, str)>, mut missed: Vec<str>) needs { Machine } {
+/// Skip links and other worktrees. Changing a hard link's date would change the original too.
+fn dated(folder: str, others: Vec<str>, tracked: Set<str>, mut found: Vec<(i64, str)>, mut missed: Vec<str>) needs { Machine } fails { Failed } {
     let .Ok(entries) = try std.sys.Fs.list(folder) else { missed.push(folder.clone()); return }
     for entry in entries {
         let path = "$folder/${entry.name}"
         if entry.name == ".git" || others.contains(path) { continue }
         if entry.kind is .Dir {
-            dated(path, others, tracked, mut found, mut missed)
+            dated(path, others, tracked, mut found, mut missed)?
         } else if entry.kind is .File {
             let stat = try std.sys.Fs.stat(path)
-            if stat is .Ok(s) && (s.nlink < 2 || tracked.contains(path)) { found.push((s.modified.ns, path.clone())) }
+            if stat is .Ok(s) {
+                if s.nlink < 2 { found.push((s.modified.ns, path.clone())) }
+                else if tracked.contains(path) { fail Failed { why: "Cannot renew a tracked hard link: $path" } }
+            }
         }
     }
 }
@@ -205,12 +225,11 @@ fn build_overlay(path: str, seed_arg: Option<str>, made: bool) -> str needs { Ma
         fail Failed { why: "Expected a build directory: $seed" }
     }
     // A Git cleanup must never traverse the mount, including from a sibling checkout.
-    if inside(checkout, seed) || inside(seed, checkout) {
-        fail Failed { why: "The build base must be separate from this worktree." }
-    }
     let storage = parent(seed)
     for tree in trees(path)? {
-        if inside(storage, tree.path) { fail Failed { why: "Keep the frozen base outside Git worktrees: $seed" } }
+        if inside(seed, tree.path) || inside(tree.path, seed) {
+            fail Failed { why: "Keep the frozen base separate from Git worktrees: $seed" }
+        }
     }
     let slot = helper("mktemp", ["-d", std.path.normalize("$storage/.bloodtree-XXXXXXXXXX")])?.trim().clone()
     try {
@@ -221,7 +240,12 @@ fn build_overlay(path: str, seed_arg: Option<str>, made: bool) -> str needs { Ma
         if !made { io(try std.sys.write_text("$slot/$STALE", ""))? }
         io(try std.sys.write_text("$admin/$OVERLAY", slot))?
         attach(slot, seed)?
-        renew(slot, checkout)?
+        try { renew(slot, checkout)? } catch {
+            Failed { why } => {
+                release(slot)?
+                fail Failed { why }
+            },
+        }
         "$slot/view"
     } catch {
         Failed { why } => {
@@ -273,7 +297,8 @@ fn remove_with_overlay(main: str, path: str, force: bool) needs { Machine } fail
         git(main, ["worktree", "remove", "--force", "--force", path.clone()])?
         return
     }
-    let lock = std.os.lock_file_blocking("$admin/bloodtree.overlay.lock") ?? fail Failed { why: "bloodtree can't write in $admin" }
+    // The caller already checked for edits. Never wait for an adoption and then remove a changed worktree.
+    let lock = std.os.lock_file("$admin/bloodtree.overlay.lock") ?? fail Failed { why: "Cannot lock $admin. Retry when the worktree is idle." }
     defer std.os.close_quiet(move lock)
     let slot = try { detach_locked(admin)? } catch {
         Failed { why } => {
