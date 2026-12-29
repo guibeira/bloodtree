@@ -86,8 +86,9 @@ Dates are compared in seconds, so an edit in the same second git wrote may escap
 Written in [Blood](https://github.com/anomalyco/blood) 0.0.23. `./test.sh` compiles and tests; `./dist.sh` makes the three programs from a
 Mac, with [Zig](https://ziglang.org/download) 0.17.1 in `$ZIG` or in the PATH. Blood 0.0.23 can't make one for Intel Macs.
 
-Pull requests are welcome. CI doesn't start by itself: run `./test.sh` on a Mac, or the smoke test of your
-system, and say in the pull request which one passed. The maintainer starts CI by hand, and on a tag `v*` it also makes the release: the
-commands are at the top of `.github/workflows/ci.yml`. The page is `site/`, published from `main`.
+Every push here is compiled and proven on the three systems; a tag `v*` also makes the release. The page is `site/`, published from `main`.
+
+Pull requests are welcome. CI doesn't start by itself on one from a fork: the maintainer starts it after reading the change. Run `./test.sh`
+on a Mac, or the smoke test of your system, and say in the pull request which one passed.
 
 MIT

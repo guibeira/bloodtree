@@ -1,11 +1,13 @@
 name: CI
-# Runs only when started by hand:
-#   gh workflow run ci.yml --ref <branch>       the three systems
-#   gh workflow run ci.yml -f pr=<number>       a pull request merged into main, on Linux and Windows
-#   gh workflow run ci.yml --ref v<version>     the three systems, then the release
+# By itself on every push here, so on our own pull requests, and never on `pull_request`. A contribution comes from a fork, and
+# waits for the maintainer to start it, merged into main, on Linux and Windows:
+#   gh workflow run ci.yml -f pr=<number>
 # One job runs on a Mac of ours, and code from a fork must not reach it: with `pr` that job stays out. Don't push a fork's branch
 # here to test it, because that brings its workflow file too.
 on:
+  push:
+    branches: ['**']
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       pr:
