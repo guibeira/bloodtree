@@ -28,6 +28,11 @@ Neither does what `bloodtree.skip` names. For a file that only one copy may use,
 `git config --add bloodtree.skip '<path or pattern>'` before `new`, which says when a rule matches nothing.
 If the disk can't share blocks, `new` refuses. Tell the user before falling back to `git worktree add`, which is a full copy.
 
+On Linux such a disk may have a build overlay instead, when the user set `bloodtree.overlaySeed`. Then `new` says so on standard error,
+and the worktree is a plain checkout: nothing that git ignores comes along (no node_modules, no .env), and `new` names what is missing.
+Install or copy what the work needs. Build with `CARGO_BUILD_BUILD_DIR="$$(bloodtree overlay)" cargo build`, and remove the worktree with
+`bloodtree rm`: `git worktree remove` leaves the overlay mounted.
+
 <!-- Written by bloodtree setup; bloodtree setup --undo removes it. -->
 """
 

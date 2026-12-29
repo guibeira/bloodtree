@@ -31,7 +31,7 @@ The installer downloads one file from the latest release, checks its SHA-256 and
 | | shares blocks on | proven by |
 |---|---|---|
 | macOS 15+, Apple Silicon | APFS | `test.sh` |
-| Linux, x86-64 | Btrfs, XFS with reflink | `smoke-linux.sh`, in Docker: Btrfs shares, ext4 doesn't |
+| Linux, x86-64 | Btrfs, XFS with reflink | `smoke-linux.sh`, in Docker: Btrfs shares, ext4 doesn't and takes overlays |
 | Windows, x86-64 | ReFS, Dev Drive (Windows 11 24H2) | `smoke-windows.sh`, on Windows Server 2025: ReFS shares, NTFS doesn't |
 
 `new` and `adopt` first try to share a file between the actual source and destination.
@@ -44,16 +44,18 @@ Without one, `new` refuses and the automatic hook leaves plain worktrees alone.
 Set `bloodtree.overlaySeed` once in the local Git config. Git checks out the source files normally.
 Bloodtree mounts the build directory separately with `fuse-overlayfs`. Each worktree sees the same
 initial files and writes to a private layer. Editing an existing file can copy its full contents.
-Ignored files such as `.env` stay in the main checkout. This mode needs Linux, access to `/dev/fuse`,
+Ignored files such as `.env` stay in the main checkout, and `new` names them on standard error. This mode needs Linux, access to `/dev/fuse`,
 `fuse-overlayfs` and `fusermount3` on PATH, and a writable parent for the seed. No setup hook is needed.
+On Ubuntu, AppArmor may let `fusermount3` mount only in your home, `/mnt`, `/media` and `/tmp`: keep the seed in one of them.
 
 Start with a **trusted, dedicated seed outside the checkouts**. Keep it unchanged for the lifetime
 of all its overlays, even while unmounted. Never use the output directory of a running build.
 Use a new seed for a new toolchain or profile. Tools that write through absolute paths or symlinks
-can still write outside the overlay.
+can still write outside the overlay. As without an overlay, `new` refuses a tracked link into the main checkout.
 
 For a Cargo project, prepare the seed once from the main checkout. Use the same build flags in both
-worktrees. Relative seed paths resolve from the main checkout.
+worktrees. A relative `bloodtree.overlaySeed` starts at the main checkout, and a seed
+given to a command at the current folder.
 
 ```sh
 set -eu
@@ -75,8 +77,12 @@ CARGO_BUILD_BUILD_DIR="$build" cargo build --release --locked
 ```
 
 Keep final Cargo targets separate per checkout. Run `bloodtree adopt` in an existing linked
-worktree. After a reboot or `bloodtree unmount`, `adopt` reopens the original layer, even if
-the default seed has changed. `bloodtree overlay` also reopens it and prints the path.
+worktree. The first overlay of an existing checkout gives its files new dates, in the same order, also
+to the ones that git ignores. Otherwise Cargo, which compares dates, can take an older checkout for
+already built. After a reboot or
+`bloodtree unmount`, `adopt` reopens the original layer, even if the default seed has changed.
+`bloodtree overlay` also reopens it and prints the path. Both also remount it if `fuse-overlayfs`
+was killed. While unmounted, the build path is read-only, so a build that uses it stops at once.
 For a one-off override use `bloodtree new experiment --overlay "$seed"`. Remove the default with
 `git config --local --unset bloodtree.overlaySeed`. A mount remains active until unmounted.
 Use the returned directory only for disposable build files. The private layer lives in a
@@ -85,7 +91,8 @@ holds the link to it. The sizes in `bloodtree list` cover only the checkout.
 
 Stop builds and use `bloodtree rm experiment` from the main checkout to unmount the view,
 remove the worktree and discard its private cache. Save any other worktree changes first.
-Even `--force` refuses a busy mount. Direct `git worktree remove` bypasses overlay cleanup.
+Even `--force` refuses a busy mount. It discards files written to an unmounted view, and it cuts
+the worktree when its private layer is missing. Direct `git worktree remove` bypasses overlay cleanup.
 Run `./smoke-overlay.sh "$PWD/bloodtree"` with `TMPDIR` set to test the mount lifecycle.
 
 ## With git and your agents
@@ -103,7 +110,7 @@ It also gives them a short skill, in `~/.agents/skills` and `~/.claude/skills`. 
 read is refused by name, and `bloodtree setup --undo` takes out only what it put in. An app that brings an older git of its own doesn't run
 the git hook: there, `bloodtree adopt` inside the worktree does the same.
 
-For scripts, without a terminal: `new` prints only the path, `list` prints name, branch, changed files, bytes and state (`locked`, `gone`)
+For scripts, without a terminal: `new` prints only the path (what an overlay lacks goes to standard error), `list` prints name, branch, changed files, bytes and state (`locked`, `gone`)
 split by tabs, and `status` prints what `git status --porcelain` does, with ` = file` for the touched ones.
 
 ## How it works
