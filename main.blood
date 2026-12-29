@@ -208,10 +208,27 @@ fn ignored(dir: str) -> Vec<str> needs { Machine } fails { Failed } {
     [bare(entry) for entry in items(git(dir, ["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"])?)]
 }
 
-/// Ignored folders that stay behind because the user said so: `git config --add bloodtree.skip <folder>`.
-fn skipped(main: str) -> Vec<str> needs { Machine } {
+/// What `bloodtree.skip` names in a folder, and the rules that name nothing there.
+struct Skip { paths: Vec<str> = [], idle: Vec<str> = [] }
+
+/// What in `dir` stays behind because the user said so: `git config --add bloodtree.skip <path>`. A rule is a line of .gitignore
+/// that starts at the top of the repository (`build` is not every `build` inside node_modules), and git itself matches it.
+fn skipped(main: str, dir: str) -> Skip needs { Machine } fails { Failed } {
+    let skip = Skip {}
     let set = git(main, ["config", "--get-all", "bloodtree.skip"]) ?? ""
-    [folder.clone() for folder in set.split("\n") if !folder.is_empty()]
+    for rule in set.split("\n") {
+        if rule.is_empty() { continue }
+        let from_top = if rule.starts_with("/") { rule.clone() } else { "/$rule" }
+        // ponytail: one walk over the folder for each rule. If somebody has many, one call can take them all.
+        let hits = items(git(dir, ["ls-files", "-o", "-i", "-x", from_top, "--directory", "-z"])?)
+        if hits.is_empty() { skip.idle.push(rule.clone()) }
+        for i in 0..hits.len() {
+            // When a rule takes all that a folder has, git names the folder and then what is in it. The folder itself stays.
+            if hits[i].ends_with("/") && i + 1 < hits.len() && hits[i + 1].starts_with(hits[i]) { continue }
+            skip.paths.push(bare(hits[i]))
+        }
+    }
+    skip
 }
 
 fn parent(path: str) -> str { std.path.parent(path) ?? "" }
@@ -265,12 +282,14 @@ fn add_weight(theirs: str, ours: str, mut weight: Weight) needs { Machine } {
 
 // ---------------------------------------------------------------- new
 
-/// What a worktree took from the main folder's ignored files, and what it did not, with the reason.
-pub struct Carried { along: Vec<str> = [], left: Vec<(str, str)> = [] }
+/// What a worktree took from the main folder's ignored files, what it did not, with the reason, and the rules of `bloodtree.skip`
+/// that matched nothing: a typo there would bring along what the user wanted out.
+pub struct Carried { along: Vec<str> = [], left: Vec<(str, str)> = [], idle: Vec<str> = [] }
 
 pub struct Grown { path: str, from: str, commit: str, carried: Carried }
 
 priv const OLD_PATH: str = "it remembers its old path"
+priv const SKIP: str = "bloodtree.skip"
 
 pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fails { Failed } {
     let all = trees(".")?
@@ -338,7 +357,7 @@ fn no_share(main: str, dir: str, all: Vec<Tree>) -> str needs { Machine } fails 
     let there = io(try std.sys.Fs.stat(dir))?
     let weight = Weight {}
     for file in items(git(main, ["ls-files", "-z"])?) { add_weight("", "$main/$file", mut weight) }
-    let skip = skipped(main)
+    let skip = skipped(main, main)?.paths
     for entry in ignored(main)? {
         if !within(entry, skip) && !holds_tree(all, "$main/$entry") && !moves_badly("$main/$entry") { add_weight("", "$main/$entry", mut weight) }
     }
@@ -375,18 +394,24 @@ fn fill(main: str, path: str) needs { Machine } fails { Failed } {
 
 /// Clones the main folder's ignored files that the worktree doesn't have.
 fn carry(main: str, path: str, all: Vec<Tree>) -> Carried needs { Machine } fails { Failed } {
-    let carried = Carried {}
-    let skip = skipped(main)
+    let skip = skipped(main, main)?
+    let carried = Carried { idle: skip.idle.clone() }
     for entry in ignored(main)? {
         let from = "$main/$entry"
         let to = "$path/$entry"
-        if inside(path, from) || within(entry, skip) || exists(to) { continue }
+        if inside(path, from) || exists(to) { continue }
+        if within(entry, skip.paths) { carried.left.push((entry.clone(), SKIP.clone())); continue }
         // The base commit may have another .gitignore, where this would show up as a new file.
         if (try git(path, ["check-ignore", "-q", "--", "$entry/"])).is_err() { continue }
         if holds_tree(all, from) { carried.left.push((entry.clone(), "it holds worktrees")); continue }
         if moves_badly(from) { carried.left.push((entry.clone(), OLD_PATH.clone())); continue }
         io(try std.sys.Fs.make_dir_all(parent(to)))?
         clone_tree(from, to)?
+        for inner in skip.paths {
+            if !inside(inner, entry) || !exists("$path/$inner") { continue }
+            io(try std.sys.Fs.remove_tree("$path/$inner"))?
+            carried.left.push((inner.clone(), SKIP.clone()))
+        }
         if way_in(main, path, to)? is .Some(link) { // ignored files are a convenience: without this one the worktree still works
             io(try std.sys.Fs.remove_tree(to))?
             carried.left.push((entry.clone(), "$link leads into the main folder"))
@@ -699,12 +724,19 @@ fn losses(main: str, tree: Tree) -> Vec<str> needs { Machine } fails { Failed } 
     let others = if tree.branch.is_empty() { "--branches" } else { "--exclude=${tree.branch}" }
     let only = git(tree.path, ["rev-list", "--count", "HEAD", "--not", "--remotes", others, "--branches"])?.trim().clone()
     if only != "0" { found.push(if only == "1" { "1 commit that exists nowhere else" } else { "$only commits that exist nowhere else" }) }
-    let skip = skipped(main)
+    let skip = skipped(main, tree.path)?.paths
     for entry in ignored(tree.path)? {
         // ponytail: a folder that both have is a cache for us; a file of yours that landed in one goes unnoticed.
         let stat = io(try std.sys.Fs.stat("${tree.path}/$entry"))?
         let known = exists("$main/$entry") && !within(entry, skip) && (!(stat.kind is .File) || same("$main/$entry", stat))
-        if !known && !entry.ends_with(".DS_Store") { found.push("$entry, ignored by git and only here") }
+        if !known {
+            if !entry.ends_with(".DS_Store") { found.push("$entry, ignored by git and only here") }
+            continue
+        }
+        // What was left out of a folder that both have, and this one made for itself.
+        for inner in skip {
+            if inside(inner, entry) && !same("$main/$inner", io(try std.sys.Fs.stat("${tree.path}/$inner"))?) { found.push("$inner, ignored by git and only here") }
+        }
     }
     found
 }
@@ -826,6 +858,10 @@ fn portrait(grown: Grown, since: u64) -> str needs { Machine } fails { Failed } 
     text
 }
 
+fn warn_idle(grown: Grown) needs { Machine } {
+    for rule in grown.carried.idle { std.sys.Stdio.eprintln("bloodtree.skip: nothing in the main folder matches $rule") }
+}
+
 /// Names side by side in 42 columns, and how many more there are.
 fn fit(names: Vec<str>) -> str {
     let out = names[0].clone()
@@ -871,6 +907,7 @@ fn run(args: Vec<str>) needs { Machine } fails { Failed } {
     } else if verb == "new" && (n == 2 || n == 3) {
         let grown = new(myself()?, args[1], if n == 3 { .Some(args[2].clone()) } else { .None })?
         if watched() { show(.Tree, "${portrait(grown, since)?}\n\n  ${bold("cd ${typed(grown.path)?}")}")? } else { say(grown.path)? }
+        warn_idle(grown)
     } else if verb == "list" && n == 1 {
         list()?
     } else if verb == "status" && n == 1 {
@@ -878,7 +915,10 @@ fn run(args: Vec<str>) needs { Machine } fails { Failed } {
     } else if verb == "rm" && (n == 2 || n == 3 && args[2] == "--force") {
         rm(args[1], n == 3)?
     } else if verb == "adopt" && n == 1 {
-        if adopt(myself()?, ".", false)? is .Some(grown) && watched() { show(.Tree, portrait(grown, since)?)? }
+        if adopt(myself()?, ".", false)? is .Some(grown) {
+            if watched() { show(.Tree, portrait(grown, since)?)? }
+            warn_idle(grown)
+        }
     } else if verb == "adopt" && n == 2 && args[1] == "--hook" {
         let _ = try adopt(myself()?, agent_dir(), true) // whatever goes wrong, the worktree stays a plain one
     } else if verb == "sync" && n >= 3 && n % 2 == 1 {

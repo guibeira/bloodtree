@@ -24,6 +24,8 @@ with what git ignores (node_modules, target, .env). Writing in it never changes 
 - `bloodtree adopt`, inside a worktree made by `git worktree add`, turns it into one of these.
 
 Python environments, CMake folders and SwiftPM's `.build` don't come along, because they remember their old path: make them again.
+Neither does what `bloodtree.skip` names. For a file that only one copy may use, like a database with writes still to send, run
+`git config --add bloodtree.skip '<path or pattern>'` before `new`, which says when a rule matches nothing.
 If the disk can't share blocks, `new` refuses. Tell the user before falling back to `git worktree add`, which is a full copy.
 
 <!-- Written by bloodtree setup; bloodtree setup --undo removes it. -->

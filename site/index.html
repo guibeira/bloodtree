@@ -556,6 +556,7 @@
               <p>
                 Gitignored files like <code>.next</code>, <code>.env</code> and imported assets come along. CMake build folders, SwiftPM
                 <code>.build</code> and Python virtualenvs store their own path, so bloodtree leaves them behind and says so.
+                Anything you name in <code>bloodtree.skip</code>, like a dev database, stays behind too.
               </p>
               <dl class="bars" aria-label="First build after one edit, git worktree against bloodtree">
                 <div>
