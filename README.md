@@ -8,6 +8,9 @@ it, and it only spends disk on what changes.
 
 ```
 new    <name> [base]   grow a worktree
+new    <name> [base] --overlay <seed>   check out a worktree with a Linux build overlay
+overlay [seed]         mount or reuse the current worktree's build directory and print its path
+unmount                detach the build directory and keep the private changes
 list                   every branch on this trunk
 status                 what changed in this one
 rm     <name>          cut it off, the git branch stays
@@ -31,8 +34,46 @@ The installer downloads one file from the latest release, checks its SHA-256 and
 | Linux, x86-64 | Btrfs, XFS with reflink | `smoke-linux.sh`, in Docker: Btrfs shares, ext4 doesn't |
 | Windows, x86-64 | ReFS, Dev Drive (Windows 11 24H2) | `smoke-windows.sh`, on Windows Server 2025: ReFS shares, NTFS doesn't |
 
-Where the disk can't share blocks (ext4, NTFS), or the worktree would be on another disk, `new` refuses and `sync` copies and says so.
+Where the disk can't share blocks (ext4, NTFS), or the worktree would be on another disk, plain `new` refuses and `sync` copies and says so.
 `git worktree add` still makes its full copy there, and the hooks below leave it as git made it.
+
+## Linux build overlays on ext4
+
+Use `--overlay` to share a frozen build directory. Git checks out the source files normally.
+Bloodtree mounts the build directory separately with `fuse-overlayfs`. Each worktree sees the same
+initial files and writes to a private layer. Editing an existing file can copy its full contents.
+Ignored files such as `.env` stay in the main checkout. This mode needs Linux, access to `/dev/fuse`,
+`fuse-overlayfs` and `fusermount3` on PATH, and a writable parent for the seed. No setup hook is needed.
+
+Start with a **trusted, dedicated seed outside the checkouts**. Keep it unchanged for the lifetime
+of all its overlays, even while unmounted. Never use the output directory of a running build.
+Use a new seed for a new toolchain or profile. Tools that write through absolute paths or symlinks
+can still write outside the overlay.
+
+For a Cargo project, run the following from its main checkout. Choose a fresh directory for the
+seed and use the same build flags in both worktrees.
+
+```sh
+set -eu
+seed=$(mktemp -d "$HOME/build-seed.XXXXXXXX")
+CARGO_BUILD_BUILD_DIR="$seed" cargo build --release --locked
+tree=$(bloodtree new experiment --overlay "$seed")
+cd "$tree"
+build=$(bloodtree overlay)
+CARGO_BUILD_BUILD_DIR="$build" cargo build --release --locked
+```
+
+Keep final Cargo targets separate per checkout. For an existing linked worktree, run
+`build=$(bloodtree overlay "$seed")` once inside it. Run `bloodtree overlay` again to obtain
+the path after a reboot or `bloodtree unmount`. A mount remains active until unmounted.
+Use the returned directory only for disposable build files. The private layer lives in a
+`.bloodtree-*` directory alongside the seed. The worktree's Git administrative directory
+holds the link to it. The sizes in `bloodtree list` cover only the checkout.
+
+Stop builds and use `bloodtree rm experiment` from the main checkout to unmount the view,
+remove the worktree and discard its private cache. Save any other worktree changes first.
+Even `--force` refuses a busy mount. Direct `git worktree remove` bypasses overlay cleanup.
+Run `./smoke-overlay.sh "$PWD/bloodtree"` with `TMPDIR` set to test the mount lifecycle.
 
 ## With git and your agents
 

@@ -1,0 +1,183 @@
+/// Linux build caches. Keep the mount outside both the checkout and Git's
+/// administrative directory: git clean and git worktree remove must never
+/// descend into the merged view. Only the private upper layer is disposable.
+namespace bloodtree
+
+priv const OVERLAY: str = "bloodtree.overlay"
+
+fn helper(name: str, args: [str]) -> str needs { Machine } fails { Failed } {
+    let cmd = std.sys.command(name)
+    for arg in args { cmd.args.push(arg.clone()) }
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.Nonzero { output } => fail Failed { why: "$name failed: ${output.stderr.trim()}" },
+        std.sys.IoError { .. } => fail Failed { why: "$name did not run. Linux overlays need fuse-overlayfs and fusermount3 on PATH." },
+    }
+}
+
+fn option_path(path: str) needs { Machine } fails { Failed } {
+    for c in [",", ":", "\\", "\n", "\t", "\r"] {
+        if path.contains(c) { fail Failed { why: "Unsupported character in overlay path: $path" } }
+    }
+}
+
+/// Refuse foreign or nested mounts even on forced removal.
+fn mount_id(slot: str) -> str needs { Machine } fails { Failed } {
+    let table = overlay_text("/proc/self/mountinfo")?
+    if table.is_empty() { fail Failed { why: "Cannot check mounts for $slot." } }
+    let dir = slot.replace(" ", "\\040")
+    let found = ""
+    for line in table.lines() {
+        let fields = line.split(" ")
+        if fields.len() < 6 || !inside(fields[4], dir) { continue }
+        if fields[4] != "$dir/view" || !line.contains(" - fuse.fuse-overlayfs ") || !found.is_empty() {
+            fail Failed { why: "Unexpected mount in $slot. Unmount it first." }
+        }
+        found = fields[0].clone()
+    }
+    found
+}
+
+fn mounted(slot: str) -> bool needs { Machine } fails { Failed } {
+    let id = mount_id(slot)?
+    if id.is_empty() { return false }
+    if overlay_text("$slot/mount")? != id { fail Failed { why: "Another filesystem is mounted at $slot/view." } }
+    true
+}
+
+fn attach(slot: str, seed: str) needs { Machine } fails { Failed } {
+    if real(seed)? != seed || seed_id(seed)? != overlay_text("$slot/identity")? {
+        fail Failed { why: "The overlay base was replaced: $seed" }
+    }
+    if mounted(slot)? { return }
+    if !io(try std.sys.Fs.list("$slot/view"))?.is_empty() {
+        fail Failed { why: "$slot/view is not empty. Save its files before mounting." }
+    }
+    let options = "lowerdir=$seed,upperdir=$slot/upper,workdir=$slot/work"
+    let _ = helper("fuse-overlayfs", ["-o", options, "$slot/view"])?
+    let id = mount_id(slot)?
+    if id.is_empty() { fail Failed { why: "fuse-overlayfs did not mount $slot/view." } }
+    try { io(try std.sys.write_text("$slot/mount", id))? } catch {
+        Failed { why } => {
+            let _ = helper("fusermount3", ["-u", "$slot/view"])?
+            fail Failed { why }
+        },
+    }
+}
+
+fn seed_id(seed: str) -> str needs { Machine } fails { Failed } {
+    let stat = io(try std.sys.Fs.stat(seed))?
+    "${stat.dev}:${stat.inode}"
+}
+
+/// The worktree and the private directory must name one another. Never take
+/// a path to remove from a tracked file, or follow a redirected directory.
+fn overlay_slot(admin: str) -> Option<str> needs { Machine } fails { Failed } {
+    if !exists("$admin/$OVERLAY") { return .None }
+    let slot = overlay_text("$admin/$OVERLAY")?
+    option_path(slot)?
+    if slot.len() < 2 || !std.path.is_abs(slot) || !leaf(slot).starts_with(".bloodtree-") || real(slot)? != slot ||
+        overlay_text("$slot/owner")? != admin {
+        fail Failed { why: "Invalid overlay ownership in $admin/$OVERLAY." }
+    }
+    for part in ["upper", "work"] {
+        if !(io(try std.sys.Fs.stat("$slot/$part"))?.kind is .Dir) {
+            fail Failed { why: "Invalid overlay directory: $slot/$part" }
+        }
+    }
+    if !mounted(slot)? && !(io(try std.sys.Fs.stat("$slot/view"))?.kind is .Dir) {
+        fail Failed { why: "Invalid overlay mount point: $slot/view" }
+    }
+    .Some(slot)
+}
+
+fn build_overlay(path: str, seed_arg: Option<str>) -> str needs { Machine } fails { Failed } {
+    if !(std.os.target() is .Linux) { fail Failed { why: "Build overlays need Linux." } }
+    let admin = git_dir(path)?
+    if admin == git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim() {
+        fail Failed { why: "Run overlay inside a linked worktree." }
+    }
+    let lock = std.os.lock_file("$admin/bloodtree.overlay.lock") ?? fail Failed { why: "This worktree's overlay is busy." }
+    defer std.os.close_quiet(move lock)
+    if overlay_slot(admin)? is .Some(slot) {
+        let seed = overlay_text("$slot/seed")?
+        option_path(seed)?
+        if seed_arg is .Some(other) && real(other)? != seed { fail Failed { why: "This worktree already uses $seed." } }
+        attach(slot, seed)?
+        return "$slot/view"
+    }
+    let source = seed_arg ?? fail Failed { why: "Give overlay a frozen build directory." }
+    let seed = real(source)?
+    option_path(seed)?
+    if seed == "/" || !(io(try std.sys.Fs.stat(seed))?.kind is .Dir) {
+        fail Failed { why: "Expected a build directory: $seed" }
+    }
+    // A Git cleanup must never traverse the mount, including from a sibling checkout.
+    let checkout = git(path, ["rev-parse", "--show-toplevel"])?.trim().clone()
+    if inside(checkout, seed) || inside(seed, checkout) {
+        fail Failed { why: "The build base must be separate from this worktree." }
+    }
+    let storage = parent(seed)
+    for tree in trees(path)? {
+        if inside(storage, tree.path) { fail Failed { why: "Keep the frozen base outside Git worktrees: $seed" } }
+    }
+    let slot = helper("mktemp", ["-d", std.path.normalize("$storage/.bloodtree-XXXXXXXXXX")])?.trim().clone()
+    try {
+        for part in ["upper", "work", "view"] { io(try std.sys.Fs.make_dir_all("$slot/$part"))? }
+        io(try std.sys.write_text("$slot/owner", admin))?
+        io(try std.sys.write_text("$slot/seed", seed))?
+        io(try std.sys.write_text("$slot/identity", seed_id(seed)?))?
+        io(try std.sys.write_text("$admin/$OVERLAY", slot))?
+        attach(slot, seed)?
+        "$slot/view"
+    } catch {
+        Failed { why } => {
+            if !mounted(slot)? {
+                let _ = try std.sys.Fs.remove("$admin/$OVERLAY")
+                let _ = try std.sys.Fs.remove_tree(slot)
+            }
+            fail Failed { why }
+        },
+    }
+}
+
+fn detach_overlay(path: str) -> Option<str> needs { Machine } fails { Failed } {
+    if !(std.os.target() is .Linux) { return .None }
+    let admin = git_dir(path)?
+    let lock = std.os.lock_file("$admin/bloodtree.overlay.lock") ?? fail Failed { why: "This worktree's overlay is busy." }
+    defer std.os.close_quiet(move lock)
+    detach_locked(admin)?
+}
+
+fn detach_locked(admin: str) -> Option<str> needs { Machine } fails { Failed } {
+    let .Some(slot) = overlay_slot(admin)? else { return .None }
+    if mounted(slot)? {
+        let _ = helper("fusermount3", ["-u", "$slot/view"])?
+        if mounted(slot)? { fail Failed { why: "$slot/view is still mounted." } }
+    }
+    .Some(slot)
+}
+
+/// Hold the same lock as 'overlay' until Git has removed the registration.
+/// Refuse even --force if the view is busy or someone wrote to it offline.
+fn remove_with_overlay(main: str, path: str) needs { Machine } fails { Failed } {
+    let admin = git_dir(path)?
+    let lock = std.os.lock_file("$admin/bloodtree.overlay.lock") ?? fail Failed { why: "This worktree's overlay is busy." }
+    defer std.os.close_quiet(move lock)
+    let slot = detach_locked(admin)?
+    if slot is .Some(folder) {
+        if !io(try std.sys.Fs.list("$folder/view"))?.is_empty() {
+            fail Failed { why: "$folder/view has files written while unmounted. Save them first." }
+        }
+        for entry in io(try std.sys.Fs.list(folder))? {
+            if !["owner", "seed", "identity", "mount", "upper", "work", "view"].any({ allowed => allowed == entry.name }) {
+                fail Failed { why: "Unexpected file in $folder: ${entry.name}" }
+            }
+        }
+    }
+    git(main, ["worktree", "remove", "--force", "--force", path.clone()])?
+    if slot is .Some(folder) { io(try std.sys.Fs.remove_tree(folder))? }
+}
+
+fn overlay_text(path: str) -> str needs { Machine } fails { Failed } {
+    std.sys.Fs.read_text(path) ?? fail Failed { why: "Cannot read $path." }
+}
