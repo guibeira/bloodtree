@@ -67,12 +67,15 @@ if [ "$disk" = copies ]; then
     ok "new refuses, says why and leaves nothing; the hook leaves a plain worktree alone"
     exit
 fi
+echo x > cache/outbox.db
+git config --add bloodtree.skip 'cache/outbox*'
 before=$(used)
 "$bt" new w >/dev/null
 after=$(used)
 cd ../main.trees/w
 [ -z "$(git status --porcelain)" ] || no "the worktree was born dirty"
 [ -s cache/big.bin ] || no "the ignored folder did not come along"
+[ ! -e cache/outbox.db ] || no "bloodtree.skip did not leave the file behind"
 [ $((after - before)) -lt 8000 ] || no "new spent $((after - before)) KB"
 echo x >> a.txt
 "$bt" status | grep -q "M a.txt" || no "status"

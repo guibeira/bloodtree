@@ -248,6 +248,39 @@ test "what would not work elsewhere, or leads back, is left behind" {
     }
 }
 
+test "bloodtree.skip takes a path inside an ignored folder and a *, and says when it matches nothing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bloodtree")?
+        must(temp.path(), REPO)
+        let main = "${temp.path()}/main"
+        let tree = "$main.trees/w"
+        must(main, "printf '.data/\\nonly/\\ndev.db*\\n' >> .git/info/exclude; mkdir -p .data only/queue cache/build
+            touch .data/cache .data/outbox.db .data/outbox.db-wal only/queue/a.db dev.db dev.db-wal dev.db-shm cache/build/kept
+            for rule in build/ '.data/outbox.db*' only/queue/a.db 'dev.db*'; do git config --add bloodtree.skip \"$$rule\"; done")
+        let before = must(main, PHOTO)
+        // `build` is the one at the top, and a folder left empty is still there for the program that expects it.
+        let born = "cache/build/kept\ncache/c.bin\n.data/cache\nonly/queue"
+        let look = "ls -d build dev.db* 2>/dev/null; find cache -type f | sort; find .data -type f; find only -mindepth 1; git status --porcelain"
+        assert must(main, "$$bt new w") == must(main, "cd ../main.trees/w && pwd -P")
+        std.test.assert_eq("new", must(tree, look), born)
+        must(main, "$$bt rm w && git worktree add -q ../main.trees/w w")
+        assert must(tree, "$$bt adopt") == ""
+        std.test.assert_eq("adopt", must(tree, look), born)
+        assert must(main, PHOTO) == before
+        // What the worktree made in that place is its own, even inside a folder that both have.
+        must(tree, "echo mine > .data/outbox.db")
+        let ran = sh(main, "$$bt rm w")
+        assert !ran.ok && ran.out.contains(".data/outbox.db, ignored by git and only here") && !ran.out.contains("outbox.db-wal")
+        must(main, "$$bt rm w --force && git config --add bloodtree.skip .data/typo.db && git config --add bloodtree.skip a.txt")
+        assert must(main, "$$bt new x 2>/dev/null") == must(main, "cd ../main.trees/x && pwd -P")
+        let said = must(main, "$$bt new y 2>&1 >/dev/null")
+        std.test.assert_eq("idle", said, "bloodtree.skip: nothing in the main folder matches .data/typo.db\nbloodtree.skip: nothing in the main folder matches a.txt")
+        let picture = must(main, "NO_COLOR=1 script -q /dev/null $$bt new z | tr -d '\\r'")
+        assert picture.contains("(bloodtree.skip)")
+        temp.close()?
+    }
+}
+
 test "new refuses and leaves nothing" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("bloodtree")?

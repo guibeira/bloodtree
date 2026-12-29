@@ -59,13 +59,27 @@ Each file is a clone of the main folder's: both use the same blocks on the disk,
 Writing in a worktree never changes the main folder: the tests try 27 ways to do it and compare every file, date and permission after each.
 
 - Worktrees go to `../<repository>.trees/<name>`. `git config bloodtree.dir <folder>` picks another place, relative to the main folder.
-- What git ignores comes along, except for `git config --add bloodtree.skip <folder>`.
+- What git ignores comes along, except what `bloodtree.skip` names: see [What stays behind](#what-stays-behind).
 - Some folders remember their old path and are left behind: Python environments (`pyvenv.cfg`), CMake builds (`CMakeCache.txt`) and SwiftPM's
   `.build`. So is an ignored folder with a link into the main folder. A tracked link like that makes `new` refuse.
 - `adopt` replaces only the files that hold the same bytes as the main folder's. An edited file is never touched.
 - `rm` refuses when something would be lost: changes, commits that are nowhere else, ignored files that are only there. `--force` cuts anyway.
 - `sync` only deletes inside folders it made. `--keep <name or *.ext>` leaves alone what the target already has by that name.
 - A program that writes to the main folder by its absolute path still changes it.
+
+### What stays behind
+
+A build cache is good to have twice. A dev database with writes still to send is not: both copies would send them. Name it before `new`:
+
+```sh
+git config --add bloodtree.skip '.data/outbox.db*'
+```
+
+- A rule is a line of `.gitignore` that starts at the top of the repository: a file, a folder or a `*`, also inside an ignored folder, whose
+  other files still come along. `**/*.sqlite` looks at any depth. The `*` above takes SQLite's `-wal` and `-shm` too.
+- `new` and `adopt` say so when a rule matches nothing. The hooks have nobody to tell, so try a new rule with `new` first.
+- It doesn't take out what a worktree already has, nor what git tracks, and it doesn't look inside another repository: name its whole folder.
+- `rm` refuses to lose what a worktree made for itself in that place.
 
 ### The numbers
 
